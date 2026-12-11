@@ -42,7 +42,7 @@ pub struct Provider {
     /// Base URL of the gateway's `/integrity` routes. From configuration, never from traffic.
     pub base_url: String,
     /// Name of the environment variable holding the gateway key. Relay hides `Authorization` from
-    /// plugins, so the key is read from the same variable Relay read it from.
+    /// plugins, so the plugin needs its own copy of the key. `None` sends no key.
     pub api_key_env: Option<String>,
     /// Model name globs to ask this gateway about. Empty means every model.
     pub models: Vec<String>,

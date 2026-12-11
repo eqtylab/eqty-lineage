@@ -116,6 +116,13 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
     assert!(codes.is_empty(), "a complete entry is valid: {codes:?}");
     assert_eq!(config.provider_manifests[0].models, ["gpt-*"]);
 
+    let (config, _) = parse(json!({ "provider_manifests": [{ "base_url": "https://h" }] }));
+    assert_eq!(
+        config.provider_manifests[0].api_key_env.as_deref(),
+        Some("EQTY_GATEWAY_KEY"),
+        "the key is read from one variable whichever agent runs"
+    );
+
     for broken in [
         json!([{ "api_key_env": "K" }]),
         json!([{ "base_url": "localhost:4000" }]),

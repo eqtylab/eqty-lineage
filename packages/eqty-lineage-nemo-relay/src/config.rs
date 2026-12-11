@@ -134,7 +134,8 @@ impl Config {
                     "provider_manifests.invalid",
                     "provider_manifests",
                     "provider_manifests must be an array of tables, each with an https base_url \
-                     (http only to localhost), and optionally api_key_env (a non-empty string) \
+                     (http only to localhost), and optionally api_key_env (a non-empty string, \
+                     EQTY_GATEWAY_KEY when left out) \
                      and models (an array of strings)",
                 )),
             }
@@ -143,6 +144,10 @@ impl Config {
         (config, diagnostics)
     }
 }
+
+/// The variable the gateway key is read from when an entry names none. One name for every agent,
+/// since each agent reads its own key from a different variable.
+pub const GATEWAY_KEY: &str = "EQTY_GATEWAY_KEY";
 
 /// Parse one `provider_manifests` entry. Returns `None` if any part of it is malformed.
 ///
@@ -161,8 +166,8 @@ fn provider(entry: &Json) -> Option<Provider> {
         return None;
     }
     let api_key_env = match entry.get("api_key_env") {
-        Some(name) => Some(name.as_str().filter(|name| !name.trim().is_empty())?),
-        None => None,
+        Some(name) => name.as_str().filter(|name| !name.trim().is_empty())?,
+        None => GATEWAY_KEY,
     };
     let models = match entry.get("models") {
         Some(models) => models
@@ -174,7 +179,7 @@ fn provider(entry: &Json) -> Option<Provider> {
     };
     Some(Provider {
         base_url: base_url.to_string(),
-        api_key_env: api_key_env.map(str::to_string),
+        api_key_env: Some(api_key_env.to_string()),
         models,
     })
 }
