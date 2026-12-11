@@ -327,3 +327,27 @@ async fn the_blob_total_tracks_what_is_actually_held() {
         "but genuinely new content does"
     );
 }
+
+#[tokio::test]
+async fn taking_back_a_collection_also_drops_its_blobs() {
+    let mut session = session();
+    let member = session.stage_content(b"hello").expect("a member stages");
+    let before = session.blob_bytes();
+    let mark = session.mark();
+    session
+        .register_collection(
+            &[("0001".to_string(), member.as_str().to_string())].into(),
+            metadata("Prompts"),
+            None,
+        )
+        .await
+        .expect("a collection registers");
+    assert!(session.blob_bytes() > before);
+
+    session.take_back(mark);
+    assert_eq!(
+        session.blob_bytes(),
+        before,
+        "a collection sealed and taken back on every turn must not pile up"
+    );
+}

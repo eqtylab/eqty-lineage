@@ -105,8 +105,9 @@ nemo-relay claude
 ```
 
 Everything after `--` goes to the agent, for example `nemo-relay claude -- -p "<prompt>"`. When the
-session ends, its manifest is in `manifest_dir`. Codex has no session-end event, so its manifest is
-written when Relay shuts down.
+session ends, its manifest is in `manifest_dir`. The file is also brought up to date at the end of
+every turn, gateway manifests included. Codex has no session-end event, so its final manifest, the
+one with the coverage node, is written when Relay shuts down.
 
 ### Through a model gateway
 

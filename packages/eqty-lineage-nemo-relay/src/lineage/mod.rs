@@ -117,6 +117,7 @@ pub struct Mark {
 enum Added {
     Content(String),
     Described((String, String)),
+    Blob(String),
 }
 
 /// Run an operation again with the fallback key if the signer failed partway through it. What the
@@ -167,7 +168,7 @@ impl LineageSession {
         }
     }
 
-    /// Remove every statement and dedup entry added since `mark`.
+    /// Remove every statement, dedup entry and blob added since `mark`.
     pub fn take_back(&mut self, mark: Mark) {
         self.statements.truncate(mark.statements);
         self.signer_used = mark.signer_used;
@@ -175,6 +176,12 @@ impl LineageSession {
             match added {
                 Added::Content(cid) => self.registered_content.remove(&cid),
                 Added::Described(pair) => self.described.remove(&pair),
+                Added::Blob(cid) => {
+                    if let Some(bytes) = self.blobs.remove(&cid) {
+                        self.blob_bytes -= bytes.len();
+                    }
+                    true
+                }
             };
         }
     }
@@ -261,8 +268,9 @@ impl LineageSession {
     /// forever, which would throttle checkpoints for a session that never actually grew.
     fn put_blob(&mut self, cid: String, bytes: Vec<u8>) {
         self.blob_bytes += bytes.len();
-        if let Some(replaced) = self.blobs.insert(cid, bytes) {
-            self.blob_bytes -= replaced.len();
+        match self.blobs.insert(cid.clone(), bytes) {
+            Some(replaced) => self.blob_bytes -= replaced.len(),
+            None => self.added.push(Added::Blob(cid)),
         }
     }
 

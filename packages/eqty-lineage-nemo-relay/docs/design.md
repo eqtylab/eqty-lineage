@@ -117,13 +117,21 @@ Relay subscriber (sync, must return promptly)
        └─ bounded queue (4096)
             └─ worker thread, current-thread runtime
                  └─ one Recorder per session
-                      └─ SessionEnded *or* Drop → seal + generate_manifest → {session_id}.json
+                      ├─ TurnEnded → fetch gateway manifests, seal a copy → {session_id}.json
+                      └─ SessionEnded *or* Drop → seal + coverage + generate_manifest → {session_id}.json
 ```
 
 Three constraints decide that shape. The subscriber is synchronous and must return, so it classifies
 and hands off. The recorder is async and single-owner, so one worker thread owns every recorder — an
 actor, not a shared lock. And **Codex never closes its agent scope**, so `Drop` is not cleanup: it is
-the only export path a Codex session will ever take.
+the only final export a Codex session will ever take.
+
+Until then, each turn end (Codex's and Claude Code's `Stop` hook) rewrites the file with everything
+the session has so far: the conversation sealed as it stands, the gateway manifests of the turn's
+calls, and the links to them. The sealed collections are signed and then taken back, because the
+next turn's collections have more members. There is no coverage node until the session ends, which
+is how a reader tells the file may still grow. Ordinary checkpoints between turn ends write the
+same kind of file, spaced out by how much a rewrite costs.
 
 The queue is bounded on purpose. Unbounded would turn a slow recorder into unbounded memory inside
 the agent's process; blocking would stall the agent, which a collector must never do. Overflow is
@@ -203,6 +211,8 @@ per call, signed by the plugin and marked `matchedBy: x-nemo-relay-request-id`:
 - one from the session's prompts to the gateway's `Client Request`,
 - one from the gateway's `Delivered Response` (or `Response Body`) to the session's completions.
 
+Each call is asked about at the end of its turn, and again at export if it was still missing then.
+
 The gateway's statements are merged exactly as the gateway served them. They are not decoded and
 re-encoded, so each one still hashes to the id its credential signed. Its anchors are kept too.
 
@@ -257,7 +267,8 @@ scope tree, not from the event, which is why `session.rs` exists at all.
 
 **Codex never closes its agent scope.** Its plugin hook schema has no `SessionEnd`, so Relay emits no
 `agent` scope end and `SessionEnded` never fires. Flushing on `Drop` is not tidy-shutdown hygiene
-here; on Codex it is the only path that will ever write a manifest.
+here; on Codex it is the only path that writes a final manifest. Its turn end does arrive, as the
+`codex-turn` scope end, and that is what keeps the file current between turns.
 
 ## Not knowing is recorded as not knowing
 

@@ -20,7 +20,7 @@ pub const RELAY_REQUEST_ID: &str = "x-nemo-relay-request-id";
 /// The gateway writes its record after it has sent the response, so a miss is retried.
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// The most time one session's export may spend waiting on gateways. Every session's events queue
-/// behind this wait, and on Codex it happens at gateway shutdown.
+/// behind this wait, which happens at turn ends and at export.
 const SESSION_BUDGET: Duration = Duration::from_secs(10);
 /// How long a 404 is retried, at least. A call the gateway never saw answers 404 for good.
 const NOT_FOUND_BUDGET: Duration = Duration::from_secs(3);

@@ -110,6 +110,7 @@ pub struct Recorder {
 }
 
 /// One model call, held until the collections it should point at exist.
+#[derive(Clone)]
 struct ModelCall {
     /// What the call consumed that is not monologue: the instruction that caused it, the model.
     carried: Vec<AssetRef>,
@@ -131,11 +132,14 @@ struct ModelCall {
     /// Relay's id for the upstream request, the model the call asked for, and when it ended, if
     /// the event had an id.
     provider_request: Option<(String, Option<String>, Instant)>,
+    /// Whether its provider has been asked for this call's manifest yet.
+    asked: bool,
     /// The provider's record of this call, set once its manifest has been fetched.
     provider: Option<ProviderLink>,
 }
 
 /// The nodes in the provider's manifest that a model call links to.
+#[derive(Clone)]
 struct ProviderLink {
     /// The provider's own id for the call.
     request_id: String,
@@ -708,6 +712,7 @@ impl Recorder {
             details,
             at,
             provider_request: None,
+            asked: false,
             provider: None,
         });
         self.count("ModelCall");
@@ -726,12 +731,25 @@ impl Recorder {
         self.lineage.signer_registration()
     }
 
-    /// Every recorded call that has an upstream request id, as `(relay request id, model, ended)`.
-    pub fn provider_requests(&self) -> Vec<(String, Option<String>, Instant)> {
+    /// The calls not yet linked to a provider manifest, as `(relay request id, model, ended)`, now
+    /// counted as asked. `unasked_only` leaves out the ones asked before.
+    pub fn provider_requests(
+        &mut self,
+        unasked_only: bool,
+    ) -> Vec<(String, Option<String>, Instant)> {
         self.calls
-            .iter()
-            .filter_map(|call| call.provider_request.clone())
+            .iter_mut()
+            .filter(|call| call.provider.is_none() && !(unasked_only && call.asked))
+            .filter_map(|call| {
+                call.asked = true;
+                call.provider_request.clone()
+            })
             .collect()
+    }
+
+    /// How many model calls a manifest restates, each signed again on every [`Self::interim`].
+    pub fn calls_held(&self) -> usize {
+        self.calls.len()
     }
 
     /// Link a call to the nodes its provider's manifest registered for the same request.
@@ -986,6 +1004,32 @@ impl Recorder {
     /// before export therefore keeps the files, tools and agents and loses what was said.
     pub async fn snapshot(&self) -> Result<Manifest> {
         self.lineage.snapshot().await
+    }
+
+    /// [`Self::snapshot`] with the conversation sealed as it stands, its model calls and their
+    /// provider links, but no coverage node, since the session may still grow.
+    ///
+    /// The sealed part is signed and then taken back, because the next seal has more members and
+    /// so names different collections. Only `finish` seals for good.
+    pub async fn interim(&mut self) -> Result<Manifest> {
+        let mark = self.lineage.mark();
+        let kept = (
+            self.monologue.clone(),
+            self.calls.clone(),
+            self.stats.clone(),
+            self.bytes.clone(),
+        );
+        let sealed = self.seal_monologue(None).await;
+        let manifest = match sealed {
+            Ok(()) => self.lineage.snapshot().await,
+            Err(error) => Err(error),
+        };
+        self.lineage.take_back(mark);
+        (self.monologue, self.calls, self.stats, self.bytes) = kept;
+        match manifest {
+            Ok(manifest) => Ok(manifest),
+            Err(_) => self.lineage.snapshot().await,
+        }
     }
 
     /// How many statements exist, so a caller can skip a snapshot that would say nothing new.

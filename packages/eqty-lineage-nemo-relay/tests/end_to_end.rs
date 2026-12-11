@@ -3846,6 +3846,135 @@ fn a_provider_manifest_is_merged_whole_and_joined_to_its_call() {
     );
 }
 
+/// One gateway call that then waits, with its turn closed, under a turn scope called `turn_name`.
+fn a_turn_through_the_gateway(session: &str, turn_name: &str, agent_kind: &str) -> Vec<Event> {
+    let mut events = vec![mark(
+        session,
+        "01a040aa-0000-0000-0000-0000000000f0",
+        "01a040aa-0000-0000-0000-0000000000f0",
+        "session.start",
+        serde_json::json!({ "agent_kind": agent_kind }),
+    )];
+    events.extend(call_sent_as(session, "relay-request-7"));
+    let turn = events[1].uuid().to_string();
+    let root = events[1]
+        .parent_uuid()
+        .expect("the turn has a parent")
+        .to_string();
+    events.push(turn_scope(session, &turn, &root, "end"));
+    events
+        .into_iter()
+        .map(|event| {
+            let mut raw = serde_json::to_value(&event).expect("an event serializes");
+            if raw["name"] == "claude-code-turn" {
+                raw["name"] = turn_name.into();
+            }
+            raw["metadata"]["agent_kind"] = agent_kind.into();
+            decode_event(&raw.to_string()).expect("and decodes again")
+        })
+        .collect()
+}
+
+#[test]
+fn a_turn_end_writes_the_gateway_manifest_before_the_session_ends() {
+    // Codex never ends its session, so a turn end is the last word it gives until Relay exits.
+    // Claude Code ends turns the same way, and its file is brought up to date between them too.
+    for (turn_name, agent_kind, tag) in [
+        ("codex-turn", "codex", "c1"),
+        ("claude-code-turn", "claude-code", "c2"),
+    ] {
+        let (theirs, asked, answered) = provider_manifest();
+        let served = theirs.to_string();
+        let (base_url, seen) = gateway(move |path, _| match path {
+            "/integrity/logs/by-client-request-id/relay-request-7" => (
+                200,
+                r#"{"status":"ready","request_id":"provider-7"}"#.into(),
+            ),
+            "/integrity/manifest/provider-7" => (200, served.clone()),
+            _ => (500, "{}".into()),
+        });
+        let session = format!("01a040aa-0000-0000-0000-0000000000{tag}");
+        let into = TempDir::new().expect("a temp dir");
+        let router = Arc::new(Mutex::new(SessionRouter::new()));
+        let mailbox = Mailbox::start_with_providers(
+            into.path().to_path_buf(),
+            policy(),
+            signer_factory(),
+            forget_with(&router),
+            ignore_marks(),
+            vec![Provider {
+                base_url,
+                api_key_env: None,
+                models: Vec::new(),
+            }],
+        );
+        for event in a_turn_through_the_gateway(&session, turn_name, agent_kind) {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+
+        // The mailbox stays open: this is the file as it stands while the agent waits for its user.
+        let path = await_manifests(&into, 1).remove(0);
+        let mut waiting = serde_json::Value::Null;
+        for _ in 0..300 {
+            waiting = serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+            if waiting["statements"].to_string().contains(&asked) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let statements = waiting["statements"].as_object().expect("statements");
+        for (id, statement) in theirs["statements"].as_object().expect("their statements") {
+            assert_eq!(
+                statements.get(id),
+                Some(statement),
+                "{turn_name}: the gateway's statements are in"
+            );
+        }
+        let links = statements
+            .values()
+            .map(|statement| statement.to_string())
+            .filter(|statement| statement.contains("ComputationRegistration"))
+            .filter(|statement| statement.contains(&asked) || statement.contains(&answered))
+            .filter(|statement| {
+                !theirs["statements"]
+                    .to_string()
+                    .contains(statement.as_str())
+            })
+            .count();
+        assert_eq!(
+            links, 2,
+            "{turn_name}: both bridges to the gateway's nodes are in"
+        );
+        let blobs = decoded_blobs(&path);
+        assert!(
+            blobs.contains("\"prompts\""),
+            "{turn_name}: and the conversation they join"
+        );
+        assert!(
+            !blobs.contains("\"EventsDropped\""),
+            "{turn_name}: still no coverage node, since the session may go on"
+        );
+
+        drop(mailbox);
+        let finished: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+        assert!(coverage_of(&finished).contains("\"ProviderManifestMerged\":1"));
+        let seen = seen.lock().expect("the hits lock");
+        assert_eq!(
+            seen.iter()
+                .filter(|hit| hit.starts_with("/integrity/manifest/"))
+                .count(),
+            1,
+            "{turn_name}: a call linked at its turn end is not fetched again at exit: {seen:?}"
+        );
+    }
+}
+
 #[test]
 fn a_call_with_no_provider_manifest_says_so() {
     let (base_url, _seen) = gateway(|_, _| (200, r#"{"status":"failed","request_id":"x"}"#.into()));
