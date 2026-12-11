@@ -80,6 +80,10 @@ fn a_real_session_classifies_end_to_end() {
         .iter()
         .filter(|e| matches!(e, LineageEvent::PromptSubmitted { .. }))
         .count();
+    let turn_ends = classified
+        .iter()
+        .filter(|e| matches!(e, LineageEvent::TurnEnded))
+        .count();
 
     assert_eq!(starts, 1, "one session.start mark");
     assert_eq!(
@@ -92,9 +96,10 @@ fn a_real_session_classifies_end_to_end() {
     );
     assert_eq!(tool_starts, 3, "three Bash calls");
     assert_eq!(tool_ends, 3, "each Bash call closed");
+    assert_eq!(turn_ends, 1, "the turn closes on Codex's `Stop` hook");
     assert_eq!(
         classified.len(),
-        starts + prompts + model_starts + model_calls + tool_starts + tool_ends,
+        starts + prompts + turn_ends + model_starts + model_calls + tool_starts + tool_ends,
         "nothing else in this capture is lineage: {classified:#?}"
     );
 }

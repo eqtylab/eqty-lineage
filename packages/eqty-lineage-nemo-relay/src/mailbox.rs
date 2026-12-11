@@ -14,7 +14,8 @@
 //! **Codex never closes its agent scope.** There is no `SessionEnd` in its plugin hook schema, so
 //! `SessionEnded` never arrives and a design that exported only on that event would record every
 //! Codex session and write none of them. Shutdown is therefore a real export path, not cleanup:
-//! dropping the mailbox flushes every session still open.
+//! dropping the mailbox flushes every session still open. Until then, each turn end brings the
+//! session's file up to date, gateway manifests included.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,6 +135,10 @@ struct SessionState {
     /// event queue, until events overflow it and are dropped. A recording that cannot be written is
     /// already lost; spending the session's throughput rediscovering that loses the rest with it.
     attempted_at: usize,
+    /// The provider manifests linked so far, merged into every write of this session's file.
+    provider_manifests: Vec<Json>,
+    /// Their size as JSON, which every write copies like a blob.
+    provider_bytes: usize,
 }
 
 impl SessionState {
@@ -315,8 +320,8 @@ impl Drop for Mailbox {
     ///
     /// Joining rather than detaching is what makes this correct: the library can be unloaded
     /// immediately after the component is deactivated, and a detached thread would be writing
-    /// manifests into an address space that is being torn down. On Codex this is also the *only*
-    /// path that writes anything.
+    /// manifests into an address space that is being torn down. On Codex this is also the only
+    /// final export.
     fn drop(&mut self) {
         // Closing the channel is the shutdown signal; the worker's loop ends when it drains.
         self.sender = None;
@@ -415,6 +420,8 @@ fn run(
                     turn_prompt_attributed: false,
                     live_subagents: Vec::new(),
                     turn_agent: None,
+                    provider_manifests: Vec::new(),
+                    provider_bytes: 0,
                 },
             );
             shed_stale(&dropped, &mut shed_candidates, |session_id| {
@@ -426,14 +433,19 @@ fn run(
         // session ever produces is written at the very end, so a crash, a kill, or a machine losing
         // power takes the whole recording with it -- and nothing is visible while the agent works.
         let boundary = completes_work(&event);
+        let turn_ended = matches!(*event, LineageEvent::TurnEnded);
 
         let finished = {
             let Some(state) = sessions.get_mut(&session_id) else {
                 continue;
             };
             let finished = runtime.block_on(apply(state, *event, &at));
-            if !finished && boundary {
-                runtime.block_on(checkpoint(state));
+            if !finished && turn_ended {
+                // Events queue behind the gateway wait; after a turn there are usually none.
+                runtime.block_on(link_providers(state, &providers, false));
+                runtime.block_on(checkpoint(state, true));
+            } else if !finished && boundary {
+                runtime.block_on(checkpoint(state, false));
             }
             finished
         };
@@ -1272,37 +1284,44 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
-/// Write what has been recorded so far, so the session is not all-or-nothing.
+/// Write what has been recorded so far, so the session is not all-or-nothing. `now` skips the
+/// interval, for a turn end.
 ///
 /// The checkpoint carries no coverage node. That is the signal a reader needs: coverage states what
 /// a recording could not see, which is only knowable once it has stopped, so a manifest without one
 /// was written mid-session and may still grow.
-async fn checkpoint(state: &mut SessionState) {
+async fn checkpoint(state: &mut SessionState, now: bool) {
     let count = state.recorder.statement_count();
-    if count == state.attempted_at {
+    if count == state.attempted_at && !now {
         return;
     }
     // The first one happens as soon as there is anything to write: until a manifest exists on disk,
-    // a crash loses the session outright. After that the interval widens with the cost of a rewrite,
-    // because a snapshot copies the entire recording rather than the part that changed.
-    if state.attempted_at > 0 {
-        let interval =
-            CHECKPOINT_EVERY.max(state.recorder.blob_bytes() / CHECKPOINT_BYTES_PER_STATEMENT);
-        if count - state.attempted_at < interval {
+    // a crash loses the session outright. After that the interval widens with the cost of a rewrite:
+    // a snapshot copies the entire recording, and every model call so far is signed again.
+    if state.attempted_at > 0 && !now {
+        let interval = CHECKPOINT_EVERY
+            .max(
+                (state.recorder.blob_bytes() + state.provider_bytes)
+                    / CHECKPOINT_BYTES_PER_STATEMENT,
+            )
+            .max(state.recorder.calls_held());
+        if count.saturating_sub(state.attempted_at) < interval {
             return;
         }
     }
     // Pace failed snapshot attempts too, so repeated failures cannot trigger a rewrite per event.
     state.attempted_at = count;
-    let Ok(manifest) = state.recorder.snapshot().await else {
+    let Ok(manifest) = state.recorder.interim().await else {
         return;
     };
     // The signer's registration goes in here too. After a crash this may be the only copy, and
     // statements signed by a notary mean little without the evidence behind its key.
     let registration = state.recorder.signer_registration();
-    let merging = registration
-        .iter()
-        .map(|registration| (**registration).clone());
+    let merging = state.provider_manifests.iter().cloned().chain(
+        registration
+            .iter()
+            .map(|registration| (**registration).clone()),
+    );
     if let Ok((json, _)) = merged_json(&manifest, merging) {
         // The result is deliberately unused here: a checkpoint is superseded by the next one and by
         // the final export, so a failed one costs nothing a later write does not replace. It is the
@@ -1348,6 +1367,52 @@ fn shed_stale(
     }
 }
 
+/// Fetch the provider manifests of calls not linked yet, and link them.
+///
+/// At a turn end and at export, not as each call ends: the gateway writes its record after the
+/// response, and a turn end is when nothing waits on this thread. Every call still missing is asked
+/// about each time; `last` allows the longer wait, and counts the ones that stay missing.
+async fn link_providers(state: &mut SessionState, providers: &[Provider], last: bool) {
+    if providers.is_empty() {
+        return;
+    }
+    let wanted = state.recorder.provider_requests();
+    if wanted.is_empty() {
+        return;
+    }
+    let budget = if last {
+        provider::SESSION_BUDGET
+    } else {
+        provider::TURN_BUDGET
+    };
+    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget).await;
+    for (relay_request_id, model, _) in wanted {
+        let Some(found) = fetched.remove(&relay_request_id) else {
+            if last
+                && let Some(provider) = providers
+                    .iter()
+                    .find(|provider| provider.serves(model.as_deref()))
+            {
+                state
+                    .recorder
+                    .note_provider_manifest_missing(provider.key().is_err());
+            }
+            continue;
+        };
+        let linked = state.recorder.link_provider(
+            &relay_request_id,
+            found.request_id,
+            found.client_request.as_deref(),
+            found.response.as_deref(),
+        );
+        if linked.is_ok() {
+            state.provider_bytes +=
+                serde_json::to_vec(&found.manifest).map_or(0, |json| json.len());
+            state.provider_manifests.push(found.manifest);
+        }
+    }
+}
+
 fn export(
     runtime: &tokio::runtime::Runtime,
     session_id: &str,
@@ -1387,37 +1452,8 @@ fn export(
     };
     let checkpoint = state.path.clone();
 
-    // Fetch at export, not as each call ends. The gateway writes its record after the response,
-    // and waiting here does not hold up this session's next event.
-    let wanted = state.recorder.provider_requests();
-    let mut fetched = if providers.is_empty() {
-        HashMap::new()
-    } else {
-        runtime.block_on(provider::fetch_all(providers, wanted.clone()))
-    };
-    let mut provider_manifests = Vec::new();
-    for (relay_request_id, model, _) in wanted {
-        let Some(found) = fetched.remove(&relay_request_id) else {
-            if let Some(provider) = providers
-                .iter()
-                .find(|provider| provider.serves(model.as_deref()))
-            {
-                state
-                    .recorder
-                    .note_provider_manifest_missing(provider.key().is_err());
-            }
-            continue;
-        };
-        let linked = state.recorder.link_provider(
-            &relay_request_id,
-            found.request_id,
-            found.client_request.as_deref(),
-            found.response.as_deref(),
-        );
-        if linked.is_ok() {
-            provider_manifests.push(found.manifest);
-        }
-    }
+    runtime.block_on(link_providers(&mut state, providers, true));
+    let mut provider_manifests = std::mem::take(&mut state.provider_manifests);
 
     // Read after finishing, which can still fall back and so drop the registration.
     let Ok((manifest, registration)) =

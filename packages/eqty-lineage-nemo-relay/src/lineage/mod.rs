@@ -112,11 +112,13 @@ pub struct Mark {
     statements: usize,
     added: usize,
     signer_used: bool,
+    signing_failures: u64,
 }
 
 enum Added {
     Content(String),
     Described((String, String)),
+    Blob(String),
 }
 
 /// Run an operation again with the fallback key if the signer failed partway through it. What the
@@ -164,10 +166,19 @@ impl LineageSession {
             statements: self.statements.len(),
             added: self.added.len(),
             signer_used: self.signer_used,
+            signing_failures: self.signing_failures,
         }
     }
 
-    /// Remove every statement and dedup entry added since `mark`.
+    /// `take_back` for work thrown away rather than redone: its failed signatures are not counted
+    /// either, since nothing they would have signed is in the manifest. A fallback stands, because
+    /// the signer that failed here is as unavailable to the work that follows.
+    pub fn discard(&mut self, mark: Mark) {
+        self.take_back(mark);
+        self.signing_failures = mark.signing_failures;
+    }
+
+    /// Remove every statement, dedup entry and blob added since `mark`.
     pub fn take_back(&mut self, mark: Mark) {
         self.statements.truncate(mark.statements);
         self.signer_used = mark.signer_used;
@@ -175,6 +186,12 @@ impl LineageSession {
             match added {
                 Added::Content(cid) => self.registered_content.remove(&cid),
                 Added::Described(pair) => self.described.remove(&pair),
+                Added::Blob(cid) => {
+                    if let Some(bytes) = self.blobs.remove(&cid) {
+                        self.blob_bytes -= bytes.len();
+                    }
+                    true
+                }
             };
         }
     }
@@ -261,8 +278,9 @@ impl LineageSession {
     /// forever, which would throttle checkpoints for a session that never actually grew.
     fn put_blob(&mut self, cid: String, bytes: Vec<u8>) {
         self.blob_bytes += bytes.len();
-        if let Some(replaced) = self.blobs.insert(cid, bytes) {
-            self.blob_bytes -= replaced.len();
+        match self.blobs.insert(cid.clone(), bytes) {
+            Some(replaced) => self.blob_bytes -= replaced.len(),
+            None => self.added.push(Added::Blob(cid)),
         }
     }
 

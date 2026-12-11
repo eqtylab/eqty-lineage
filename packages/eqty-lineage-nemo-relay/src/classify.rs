@@ -160,6 +160,11 @@ pub enum LineageEvent {
     /// two indistinguishable nodes -- `compaction 1` and `compaction 2` -- which is a claim about
     /// the session that was not true.
     Compacted { phase: CompactionPhase },
+    /// A turn finished: the agent answered and is waiting for its user.
+    ///
+    /// The only end Codex reports, since it has no session end. So this is when a Codex manifest
+    /// is brought up to date.
+    TurnEnded,
     /// The session ended. This is the export trigger.
     SessionEnded,
 }
@@ -302,6 +307,10 @@ fn classify_scope(event: &Event, metadata: Option<&Json>) -> Option<LineageEvent
                 agent_id: field("agent_id"),
                 agent_kind: field("agent_type"),
             })
+        }
+
+        ("custom", true) if string_at(metadata, "nemo_relay_scope_role") == Some("turn") => {
+            Some(LineageEvent::TurnEnded)
         }
 
         // Relay converts Claude Code subagent hooks into agent scopes rather than marks.

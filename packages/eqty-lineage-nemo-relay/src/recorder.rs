@@ -110,6 +110,7 @@ pub struct Recorder {
 }
 
 /// One model call, held until the collections it should point at exist.
+#[derive(Clone)]
 struct ModelCall {
     /// What the call consumed that is not monologue: the instruction that caused it, the model.
     carried: Vec<AssetRef>,
@@ -136,6 +137,7 @@ struct ModelCall {
 }
 
 /// The nodes in the provider's manifest that a model call links to.
+#[derive(Clone)]
 struct ProviderLink {
     /// The provider's own id for the call.
     request_id: String,
@@ -726,12 +728,18 @@ impl Recorder {
         self.lineage.signer_registration()
     }
 
-    /// Every recorded call that has an upstream request id, as `(relay request id, model, ended)`.
+    /// The calls not yet linked to a provider manifest, as `(relay request id, model, ended)`.
     pub fn provider_requests(&self) -> Vec<(String, Option<String>, Instant)> {
         self.calls
             .iter()
+            .filter(|call| call.provider.is_none())
             .filter_map(|call| call.provider_request.clone())
             .collect()
+    }
+
+    /// How many model calls a manifest restates, each signed again on every [`Self::interim`].
+    pub fn calls_held(&self) -> usize {
+        self.calls.len()
     }
 
     /// Link a call to the nodes its provider's manifest registered for the same request.
@@ -980,12 +988,37 @@ impl Recorder {
     /// without one was written while the session was still running.
     ///
     /// The conversation is absent for a different reason. Its payloads are staged, and a staged blob
-    /// reaches a manifest only because a collection names it, so until `finish` seals those
-    /// collections there is nothing pointing at the prompts and completions and `resolve_blobs`
-    /// drops them. The model calls go with them, since their endpoints do not exist yet. A crash
-    /// before export therefore keeps the files, tools and agents and loses what was said.
+    /// reaches a manifest only because a collection names it, so until a seal names them
+    /// `resolve_blobs` drops the prompts and completions, and the model calls go with them.
+    /// Checkpoints use [`Self::interim`], which seals a copy, so they carry the conversation.
     pub async fn snapshot(&self) -> Result<Manifest> {
         self.lineage.snapshot().await
+    }
+
+    /// [`Self::snapshot`] with the conversation sealed as it stands, its model calls and their
+    /// provider links, but no coverage node, since the session may still grow.
+    ///
+    /// The sealed part is signed and then taken back, because the next seal has more members and
+    /// so names different collections. Only `finish` seals for good.
+    pub async fn interim(&mut self) -> Result<Manifest> {
+        let mark = self.lineage.mark();
+        let kept = (
+            self.monologue.clone(),
+            self.calls.clone(),
+            self.stats.clone(),
+            self.bytes.clone(),
+        );
+        let sealed = self.seal_monologue(None).await;
+        let manifest = match sealed {
+            Ok(()) => self.lineage.snapshot().await,
+            Err(error) => Err(error),
+        };
+        self.lineage.discard(mark);
+        (self.monologue, self.calls, self.stats, self.bytes) = kept;
+        match manifest {
+            Ok(manifest) => Ok(manifest),
+            Err(_) => self.lineage.snapshot().await,
+        }
     }
 
     /// How many statements exist, so a caller can skip a snapshot that would say nothing new.

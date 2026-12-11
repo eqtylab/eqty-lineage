@@ -20,8 +20,11 @@ pub const RELAY_REQUEST_ID: &str = "x-nemo-relay-request-id";
 /// The gateway writes its record after it has sent the response, so a miss is retried.
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// The most time one session's export may spend waiting on gateways. Every session's events queue
-/// behind this wait, and on Codex it happens at gateway shutdown.
-const SESSION_BUDGET: Duration = Duration::from_secs(10);
+/// behind this wait.
+pub const SESSION_BUDGET: Duration = Duration::from_secs(10);
+/// The same, at a turn end. Shorter because it recurs: a call the gateway never records costs it at
+/// every turn end. A call missed here is asked about again at the next one.
+pub const TURN_BUDGET: Duration = Duration::from_secs(3);
 /// How long a 404 is retried, at least. A call the gateway never saw answers 404 for good.
 const NOT_FOUND_BUDGET: Duration = Duration::from_secs(3);
 /// How long after a call ends the gateway may still be writing its record. A 404 for a call that
@@ -42,7 +45,7 @@ pub struct Provider {
     /// Base URL of the gateway's `/integrity` routes. From configuration, never from traffic.
     pub base_url: String,
     /// Name of the environment variable holding the gateway key. Relay hides `Authorization` from
-    /// plugins, so the key is read from the same variable Relay read it from.
+    /// plugins, so the plugin needs its own copy of the key. `None` sends no key.
     pub api_key_env: Option<String>,
     /// Model name globs to ask this gateway about. Empty means every model.
     pub models: Vec<String>,
@@ -87,6 +90,7 @@ fn is_safe_id(id: &str) -> bool {
 pub async fn fetch_all(
     providers: &[Provider],
     calls: Vec<(String, Option<String>, Instant)>,
+    budget: Duration,
 ) -> HashMap<String, Fetched> {
     let keys: Vec<_> = providers.iter().map(Provider::key).collect();
     // The key must not follow a redirect off the configured origin or down to plain http.
@@ -102,7 +106,7 @@ pub async fn fetch_all(
     let (Ok(proxied), Ok(direct)) = (builder().build(), builder().no_proxy().build()) else {
         return HashMap::new();
     };
-    let deadline = Instant::now() + SESSION_BUDGET;
+    let deadline = Instant::now() + budget;
     let asks = calls
         .into_iter()
         .filter(|(id, _, _)| is_safe_id(id))
@@ -385,7 +389,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime")
-            .block_on(fetch_all(&[provider], vec![("call-1".into(), None, ended)]))
+            .block_on(fetch_all(
+                &[provider],
+                vec![("call-1".into(), None, ended)],
+                SESSION_BUDGET,
+            ))
     }
 
     #[test]
