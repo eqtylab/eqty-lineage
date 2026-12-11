@@ -132,8 +132,6 @@ struct ModelCall {
     /// Relay's id for the upstream request, the model the call asked for, and when it ended, if
     /// the event had an id.
     provider_request: Option<(String, Option<String>, Instant)>,
-    /// Whether its provider has been asked for this call's manifest yet.
-    asked: bool,
     /// The provider's record of this call, set once its manifest has been fetched.
     provider: Option<ProviderLink>,
 }
@@ -712,7 +710,6 @@ impl Recorder {
             details,
             at,
             provider_request: None,
-            asked: false,
             provider: None,
         });
         self.count("ModelCall");
@@ -731,19 +728,12 @@ impl Recorder {
         self.lineage.signer_registration()
     }
 
-    /// The calls not yet linked to a provider manifest, as `(relay request id, model, ended)`, now
-    /// counted as asked. `unasked_only` leaves out the ones asked before.
-    pub fn provider_requests(
-        &mut self,
-        unasked_only: bool,
-    ) -> Vec<(String, Option<String>, Instant)> {
+    /// The calls not yet linked to a provider manifest, as `(relay request id, model, ended)`.
+    pub fn provider_requests(&self) -> Vec<(String, Option<String>, Instant)> {
         self.calls
-            .iter_mut()
-            .filter(|call| call.provider.is_none() && !(unasked_only && call.asked))
-            .filter_map(|call| {
-                call.asked = true;
-                call.provider_request.clone()
-            })
+            .iter()
+            .filter(|call| call.provider.is_none())
+            .filter_map(|call| call.provider_request.clone())
             .collect()
     }
 
@@ -998,10 +988,9 @@ impl Recorder {
     /// without one was written while the session was still running.
     ///
     /// The conversation is absent for a different reason. Its payloads are staged, and a staged blob
-    /// reaches a manifest only because a collection names it, so until `finish` seals those
-    /// collections there is nothing pointing at the prompts and completions and `resolve_blobs`
-    /// drops them. The model calls go with them, since their endpoints do not exist yet. A crash
-    /// before export therefore keeps the files, tools and agents and loses what was said.
+    /// reaches a manifest only because a collection names it, so until a seal names them
+    /// `resolve_blobs` drops the prompts and completions, and the model calls go with them.
+    /// Checkpoints use [`Self::interim`], which seals a copy, so they carry the conversation.
     pub async fn snapshot(&self) -> Result<Manifest> {
         self.lineage.snapshot().await
     }
@@ -1024,7 +1013,7 @@ impl Recorder {
             Ok(()) => self.lineage.snapshot().await,
             Err(error) => Err(error),
         };
-        self.lineage.take_back(mark);
+        self.lineage.discard(mark);
         (self.monologue, self.calls, self.stats, self.bytes) = kept;
         match manifest {
             Ok(manifest) => Ok(manifest),

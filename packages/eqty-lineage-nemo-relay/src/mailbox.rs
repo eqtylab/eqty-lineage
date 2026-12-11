@@ -1370,17 +1370,22 @@ fn shed_stale(
 /// Fetch the provider manifests of calls not linked yet, and link them.
 ///
 /// At a turn end and at export, not as each call ends: the gateway writes its record after the
-/// response, and a turn end is when nothing waits on this thread. A turn end asks about each call
-/// once; `last` asks again about every call still missing, and counts the ones that stay missing.
+/// response, and a turn end is when nothing waits on this thread. Every call still missing is asked
+/// about each time; `last` allows the longer wait, and counts the ones that stay missing.
 async fn link_providers(state: &mut SessionState, providers: &[Provider], last: bool) {
     if providers.is_empty() {
         return;
     }
-    let wanted = state.recorder.provider_requests(!last);
+    let wanted = state.recorder.provider_requests();
     if wanted.is_empty() {
         return;
     }
-    let mut fetched = provider::fetch_all(providers, wanted.clone()).await;
+    let budget = if last {
+        provider::SESSION_BUDGET
+    } else {
+        provider::TURN_BUDGET
+    };
+    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget).await;
     for (relay_request_id, model, _) in wanted {
         let Some(found) = fetched.remove(&relay_request_id) else {
             if last

@@ -134,8 +134,8 @@ impl Config {
                     "provider_manifests.invalid",
                     "provider_manifests",
                     "provider_manifests must be an array of tables, each with an https base_url \
-                     (http only to localhost), and optionally api_key_env (a non-empty string, \
-                     EQTY_GATEWAY_KEY when left out) \
+                     (http only to localhost), and optionally api_key_env (a string: \
+                     EQTY_GATEWAY_KEY when left out, empty for no key) \
                      and models (an array of strings)",
                 )),
             }
@@ -165,9 +165,10 @@ fn provider(entry: &Json) -> Option<Provider> {
     if !is_safe_base_url(base_url) {
         return None;
     }
+    // Empty says the gateway takes no key.
     let api_key_env = match entry.get("api_key_env") {
-        Some(name) => name.as_str().filter(|name| !name.trim().is_empty())?,
-        None => GATEWAY_KEY,
+        Some(name) => Some(name.as_str()?.trim()).filter(|name| !name.is_empty()),
+        None => Some(GATEWAY_KEY),
     };
     let models = match entry.get("models") {
         Some(models) => models
@@ -179,7 +180,7 @@ fn provider(entry: &Json) -> Option<Provider> {
     };
     Some(Provider {
         base_url: base_url.to_string(),
-        api_key_env: Some(api_key_env.to_string()),
+        api_key_env: api_key_env.map(str::to_string),
         models,
     })
 }

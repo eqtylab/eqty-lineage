@@ -122,6 +122,14 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         Some("EQTY_GATEWAY_KEY"),
         "the key is read from one variable whichever agent runs"
     );
+    let (config, codes) = parse(json!({ "provider_manifests": [
+        { "base_url": "https://h", "api_key_env": "" },
+    ] }));
+    assert!(codes.is_empty(), "{codes:?}");
+    assert_eq!(
+        config.provider_manifests[0].api_key_env, None,
+        "an empty name says the gateway takes no key"
+    );
 
     for broken in [
         json!([{ "api_key_env": "K" }]),
@@ -129,7 +137,7 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         // The key would cross the network in clear.
         json!([{ "base_url": "http://gateway.internal:4000" }]),
         json!([{ "base_url": "http://" }]),
-        json!([{ "base_url": "https://h", "api_key_env": "" }]),
+        json!([{ "base_url": "https://h", "api_key_env": 1 }]),
         json!([{ "base_url": "https://h", "models": "gpt-*" }]),
         // A misspelt filter must not widen to every model.
         json!([{ "base_url": "https://h", "model": ["gpt-*"] }]),

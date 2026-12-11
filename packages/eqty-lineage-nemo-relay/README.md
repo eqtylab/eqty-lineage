@@ -93,7 +93,8 @@ verifier can check the hardware behind the key.
   sign, the plugin prints a warning and signs with a software key until Relay restarts. Nothing is
   left unsigned: the statement being signed is signed again with the software key. The manifest's
   coverage shows `NotaryUnavailable`, and `SigningFailed` counts the notary's failed signatures.
-- Every statement is a request to the notary, so a remote notary slows recording down.
+- Every statement is a request to the notary, so a remote notary slows recording down. The file
+  is rewritten at every turn end, and each rewrite signs every model call of the session again.
 
 On Linux the plugin needs OpenSSL 3 (`libssl.so.3`) installed, whether or not a notary is used.
 
@@ -106,7 +107,7 @@ nemo-relay claude
 
 Everything after `--` goes to the agent, for example `nemo-relay claude -- -p "<prompt>"`. When the
 session ends, its manifest is in `manifest_dir`. The file is also brought up to date at the end of
-every turn, gateway manifests included. Codex has no session-end event, so its final manifest, the
+every turn, with the gateway manifests that are ready by then; the rest follow at a later turn end. Codex has no session-end event, so its final manifest, the
 one with the coverage node, is written when Relay shuts down.
 
 ### Through a model gateway
@@ -149,7 +150,7 @@ models   = ["gpt-6-astra-*"]    # leave out to ask about every model
 | Key | Required | Meaning |
 |---|---|---|
 | `base_url` | yes | The gateway's address. `https://`, or `http://` only to `localhost`, `127.0.0.1` or `::1`, because the key is sent to it. |
-| `api_key_env` | no | The environment variable holding the gateway key. `EQTY_GATEWAY_KEY` when left out. |
+| `api_key_env` | no | The environment variable holding the gateway key. `EQTY_GATEWAY_KEY` when left out; `""` for a gateway that takes no key. |
 | `models` | no | Model names to ask this gateway about, as glob patterns, matched against the model the agent asked for. |
 
 List only models that go through this gateway; the plugin sees a call's model name, not where it

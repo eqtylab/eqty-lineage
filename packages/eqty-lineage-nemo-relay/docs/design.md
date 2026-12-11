@@ -211,7 +211,8 @@ per call, signed by the plugin and marked `matchedBy: x-nemo-relay-request-id`:
 - one from the session's prompts to the gateway's `Client Request`,
 - one from the gateway's `Delivered Response` (or `Response Body`) to the session's completions.
 
-Each call is asked about at the end of its turn, and again at export if it was still missing then.
+Every call still missing is asked about at each turn end, for at most 3 s in all, and at export, for
+at most 10 s. Only a call still missing at export is counted as `ProviderManifestMissing`.
 
 The gateway's statements are merged exactly as the gateway served them. They are not decoded and
 re-encoded, so each one still hashes to the id its credential signed. Its anchors are kept too.

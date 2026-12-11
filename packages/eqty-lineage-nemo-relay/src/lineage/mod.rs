@@ -112,6 +112,7 @@ pub struct Mark {
     statements: usize,
     added: usize,
     signer_used: bool,
+    signing_failures: u64,
 }
 
 enum Added {
@@ -165,7 +166,16 @@ impl LineageSession {
             statements: self.statements.len(),
             added: self.added.len(),
             signer_used: self.signer_used,
+            signing_failures: self.signing_failures,
         }
+    }
+
+    /// `take_back` for work thrown away rather than redone: its failed signatures are not counted
+    /// either, since nothing they would have signed is in the manifest. A fallback stands, because
+    /// the signer that failed here is as unavailable to the work that follows.
+    pub fn discard(&mut self, mark: Mark) {
+        self.take_back(mark);
+        self.signing_failures = mark.signing_failures;
     }
 
     /// Remove every statement, dedup entry and blob added since `mark`.

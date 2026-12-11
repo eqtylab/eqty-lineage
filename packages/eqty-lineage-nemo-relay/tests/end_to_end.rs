@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use eqty_lineage_nemo_relay::{
     LineageSession, MANIFEST_MARK, Mailbox, ManifestAnnounced, ManifestMark, Policy, Provider,
-    SessionFinished, SessionRouter, SignerFactory, classify, decode_event, session_factory,
+    Recorder, SessionFinished, SessionRouter, SignerFactory, classify, decode_event,
+    session_factory,
 };
 use integrity::cid::blake3::blake3_cid_raw_binary;
 use integrity::lineage::models::manifest::Manifest;
@@ -3975,6 +3976,173 @@ fn a_turn_end_writes_the_gateway_manifest_before_the_session_ends() {
     }
 }
 
+/// `call_sent_as`, renumbered so a second call in the same session is a different call.
+fn second_call_sent_as(session: &str, relay_request_id: &str) -> Vec<Event> {
+    let tag = &session[session.len() - 2..];
+    call_sent_as(session, relay_request_id)
+        .into_iter()
+        .map(|event| {
+            let raw = serde_json::to_string(&event)
+                .expect("an event serializes")
+                .replace(&format!("a{tag}1"), &format!("a{tag}3"))
+                .replace(&format!("a{tag}2"), &format!("a{tag}4"));
+            decode_event(&raw).expect("and decodes again")
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_missed_at_its_turn_end_is_linked_at_the_next_and_the_wait_is_short() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    // The first call's record appears 5 s in, after its turn end has stopped waiting.
+    let started = std::time::Instant::now();
+    let asked_late = Arc::new(Mutex::new(Vec::new()));
+    let asks = Arc::clone(&asked_late);
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-a" => {
+            asks.lock().unwrap().push(started.elapsed());
+            if started.elapsed() < std::time::Duration::from_secs(5) {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    r#"{"status":"ready","request_id":"provider-a"}"#.into(),
+                )
+            }
+        }
+        "/integrity/logs/by-client-request-id/relay-request-b" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-b"}"#.into(),
+        ),
+        "/integrity/manifest/provider-a" | "/integrity/manifest/provider-b" => {
+            (200, served.clone())
+        }
+        _ => (500, "{}".into()),
+    });
+
+    let session = "01a040aa-0000-0000-0000-0000000000c3";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |events: Vec<Event>| {
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    let with_turn_end = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        events
+    };
+
+    send(with_turn_end(call_sent_as(session, "relay-request-a")));
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    send(with_turn_end(second_call_sent_as(
+        session,
+        "relay-request-b",
+    )));
+
+    let path = await_manifests(&into, 1).remove(0);
+    let mut linked = Vec::new();
+    for _ in 0..300 {
+        linked = metadata_nodes(&path)
+            .into_iter()
+            .filter(|node| node["computation_type"] == "provider_link")
+            .filter_map(|node| node["relayRequestId"].as_str().map(str::to_string))
+            .collect();
+        if linked.len() == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    linked.sort();
+    assert_eq!(
+        linked,
+        [
+            "relay-request-a",
+            "relay-request-a",
+            "relay-request-b",
+            "relay-request-b"
+        ],
+        "the call its turn end missed is linked at the next turn end, before the session ends"
+    );
+    // The first turn end asks within 3 s of its first ask; the second starts at 6 s.
+    let asks = asked_late.lock().unwrap().clone();
+    let quiet = asks[0] + std::time::Duration::from_millis(3500)..std::time::Duration::from_secs(6);
+    assert!(
+        !asks.iter().any(|at| quiet.contains(at)),
+        "a turn end stops asking after its short budget: {asks:?}"
+    );
+    drop(mailbox);
+}
+
+#[test]
+fn a_signature_that_fails_in_a_discarded_seal_is_not_counted() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let one_call = |recorder: &mut Recorder| {
+        runtime
+            .block_on(recorder.record_model_call(
+                Some("test-model"),
+                None,
+                b"hi",
+                Some(b"hello"),
+                None,
+                serde_json::json!({}),
+                serde_json::json!({ "computation_type": "model_call" }),
+                None,
+            ))
+            .expect("the call records");
+    };
+
+    let (url, signed) = notary_counting(usize::MAX, false);
+    let mut recorder = Recorder::new(session_factory(Some(url))().expect("a session"), policy());
+    one_call(&mut recorder);
+    let before_seal = signed.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The notary fails at the first signature of the interim seal.
+    let mut recorder = Recorder::new(
+        session_factory(Some(notary(before_seal, false)))().expect("a session"),
+        policy(),
+    );
+    one_call(&mut recorder);
+    runtime
+        .block_on(recorder.interim())
+        .expect("an interim manifest");
+    let manifest = runtime.block_on(recorder.finish(None)).expect("a manifest");
+    let manifest = serde_json::to_value(&manifest).expect("it serializes");
+
+    let coverage = coverage_of(&manifest);
+    assert!(
+        coverage.contains("\"NotaryUnavailable\":1"),
+        "the fallback stands: {coverage}"
+    );
+    assert!(
+        !coverage.contains("SigningFailed"),
+        "the failed signature was on a statement thrown away: {coverage}"
+    );
+}
+
 #[test]
 fn a_call_with_no_provider_manifest_says_so() {
     let (base_url, _seen) = gateway(|_, _| (200, r#"{"status":"failed","request_id":"x"}"#.into()));
@@ -4362,7 +4530,6 @@ fn a_notary_that_stops_signing_mid_session_still_leaves_a_manifest() {
     );
     let coverage = coverage_of(&ours);
     assert!(coverage.contains("\"NotaryUnavailable\":1"), "{coverage}");
-    assert!(coverage.contains("\"SigningFailed\":1"), "{coverage}");
     let issuers: std::collections::HashSet<_> = of_type(&ours, "CredentialRegistration")
         .map(|statement| {
             statement["credential"]["issuer"]
@@ -4396,7 +4563,6 @@ fn a_notary_that_hangs_mid_session_is_given_up_on() {
     );
     let coverage = coverage_of(&ours);
     assert!(coverage.contains("\"NotaryUnavailable\":1"), "{coverage}");
-    assert!(coverage.contains("\"SigningFailed\":1"), "{coverage}");
 }
 
 #[test]
