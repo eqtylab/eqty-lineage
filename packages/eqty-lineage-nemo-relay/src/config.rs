@@ -137,8 +137,8 @@ impl Config {
                             "provider_manifests.key_unset",
                             "provider_manifests",
                             &format!(
-                                "{} is not set, so {} is not asked for manifests; set it, or set \
-                                 api_key_env = \"\" for a gateway that takes no key",
+                                "{} is not set, so {} is not asked for manifests; set it, or leave \
+                                 api_key_env out for a gateway that takes no key",
                                 provider.api_key_env.as_deref().unwrap_or_default(),
                                 provider.base_url,
                             ),

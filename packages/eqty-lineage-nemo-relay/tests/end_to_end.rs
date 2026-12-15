@@ -4183,6 +4183,93 @@ fn only_the_end_of_the_users_turn_links_the_gateway_whether_or_not_a_delegated_e
 }
 
 #[test]
+fn a_spawned_agents_turn_that_ends_after_the_users_does_not_ask_the_gateway() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    let (base_url, seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-l" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-l"}"#.into(),
+        ),
+        "/integrity/manifest/provider-l" => (200, served.clone()),
+        _ => (404, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000cd";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |events: Vec<Event>| {
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+
+    let mut events = call_sent_as(session, "relay-request-l");
+    let user_turn = events[0].uuid().to_string();
+    let root = events[0].parent_uuid().expect("a parent").to_string();
+    events[0] = turn_with_prompt(session, &user_turn, &root, "summarize this repository");
+    let delegated = "01a040aa-0000-0000-0000-0000000dcdd1";
+    let mut spawned = serde_json::to_value(turn_with_prompt(
+        session,
+        delegated,
+        &root,
+        "list the files",
+    ))
+    .expect("an event serializes");
+    spawned["metadata"]["agent_id"] = "agent-1".into();
+    events.insert(
+        1,
+        decode_event(&spawned.to_string()).expect("and decodes again"),
+    );
+    events.push(turn_scope(session, &user_turn, &root, "end"));
+    send(events);
+    let linked = || {
+        seen.lock()
+            .expect("the hits lock")
+            .iter()
+            .any(|hit| hit.starts_with("/integrity/manifest/provider-l"))
+    };
+    for _ in 0..100 {
+        if linked() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(linked(), "the user's turn end links its call");
+
+    // The spawned agent makes one more call, then its turn ends, after the user's.
+    let mut late = second_call_sent_as(session, "relay-request-late");
+    late.push(turn_scope(session, delegated, &root, "end"));
+    send(late);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        !seen
+            .lock()
+            .expect("the hits lock")
+            .iter()
+            .any(|hit| hit.contains("relay-request-late")),
+        "a spawned agent's turn end is not taken for the user's"
+    );
+    drop(mailbox);
+}
+
+#[test]
 fn a_record_ready_after_the_turn_end_wait_is_linked_while_the_agent_waits() {
     // The gateway finishes its own work on the response 5 s after it is first asked, after the
     // turn end has stopped asking, and no further turn comes.

@@ -148,6 +148,9 @@ struct SessionState {
     /// The turn the last user prompt opened. Only its end means the agent waits for its user: a
     /// spawned agent's turn opens inside it, and its end may never arrive here.
     user_turn: Option<String>,
+    /// Turns opened for a spawned agent. Their ends can arrive after the user's turn has ended, so
+    /// they are known by id rather than by being inside it.
+    delegated_turns: HashSet<String>,
 }
 
 impl SessionState {
@@ -460,6 +463,7 @@ fn run(
                     provider_bytes: 0,
                     turn_written: (0, 0, 0),
                     user_turn: None,
+                    delegated_turns: HashSet::new(),
                     relink_until: None,
                 },
             );
@@ -485,9 +489,14 @@ fn run(
                     turn,
                     ..
                 } => state.user_turn = Some(turn.clone()),
+                LineageEvent::PromptSubmitted { turn, .. } => {
+                    state.delegated_turns.insert(turn.clone());
+                }
                 LineageEvent::TurnEnded { turn } => {
                     turn_ended = true;
-                    user_turn_ended = state.user_turn.as_ref().is_none_or(|user| user == turn);
+                    // A turn that opened without a prompt is taken as the user's.
+                    user_turn_ended = !state.delegated_turns.remove(turn)
+                        && state.user_turn.as_ref().is_none_or(|user| user == turn);
                     if user_turn_ended {
                         state.user_turn = None;
                     }
