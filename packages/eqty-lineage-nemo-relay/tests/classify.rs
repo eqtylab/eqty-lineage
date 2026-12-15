@@ -82,7 +82,7 @@ fn a_real_session_classifies_end_to_end() {
         .count();
     let turn_ends = classified
         .iter()
-        .filter(|e| matches!(e, LineageEvent::TurnEnded))
+        .filter(|e| matches!(e, LineageEvent::TurnEnded { .. }))
         .count();
 
     assert_eq!(starts, 1, "one session.start mark");

@@ -132,8 +132,8 @@ calls, and the links to them. The sealed collections are signed and then taken b
 next turn's collections have more members. There is no coverage node until the session ends, which
 is how a reader tells the file may still grow. Ordinary checkpoints between turn ends write the
 same kind of file, spaced out by how much a rewrite costs. A turn end that recorded nothing new
-skips the rewrite, and so does the end of a spawned agent's turn inside its parent's: only the
-outermost turn end waits on the gateway.
+skips the rewrite. Only the end of the turn a user's prompt opened waits on the gateway; the end of
+a turn Codex opens for a spawned agent does not, and the user's turn end does not wait for it.
 
 The queue is bounded on purpose. Unbounded would turn a slow recorder into unbounded memory inside
 the agent's process; blocking would stall the agent, which a collector must never do. Overflow is

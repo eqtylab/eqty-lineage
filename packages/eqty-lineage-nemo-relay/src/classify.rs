@@ -95,6 +95,8 @@ pub enum LineageEvent {
     /// whose every field matches a typed one but `turn_index`. That is handled where the text is,
     /// because that is the only place it differs.
     PromptSubmitted {
+        /// The turn scope's UUID, which its `TurnEnded` carries too.
+        turn: String,
         text: String,
         source: Option<String>,
         agent_id: Option<String>,
@@ -164,7 +166,7 @@ pub enum LineageEvent {
     ///
     /// The only end Codex reports, since it has no session end. So this is when a Codex manifest
     /// is brought up to date.
-    TurnEnded,
+    TurnEnded { turn: String },
     /// The session ended. This is the export trigger.
     SessionEnded,
 }
@@ -302,6 +304,7 @@ fn classify_scope(event: &Event, metadata: Option<&Json>) -> Option<LineageEvent
                     .map(str::to_string)
             };
             Some(LineageEvent::PromptSubmitted {
+                turn: event.uuid().to_string(),
                 text,
                 source,
                 agent_id: field("agent_id"),
@@ -310,7 +313,9 @@ fn classify_scope(event: &Event, metadata: Option<&Json>) -> Option<LineageEvent
         }
 
         ("custom", true) if string_at(metadata, "nemo_relay_scope_role") == Some("turn") => {
-            Some(LineageEvent::TurnEnded)
+            Some(LineageEvent::TurnEnded {
+                turn: event.uuid().to_string(),
+            })
         }
 
         // Relay converts Claude Code subagent hooks into agent scopes rather than marks.

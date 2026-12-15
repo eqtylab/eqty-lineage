@@ -143,10 +143,9 @@ struct SessionState {
     /// Statement count and staged bytes at the last turn-end write. A turn can add only staged
     /// content, the prompt and the answer, so the statement count alone misses it.
     turn_written: (usize, usize),
-    /// Turns opened and not yet ended. A spawned agent's turn opens inside its parent's, and only
-    /// the outermost end means the agent is waiting for its user. A user's prompt resets it to one,
-    /// so a turn that never reported its end cannot hold it up.
-    open_turns: usize,
+    /// The turn the last user prompt opened. Only its end means the agent waits for its user: a
+    /// spawned agent's turn opens inside it, and its end may never arrive here.
+    user_turn: Option<String>,
 }
 
 impl SessionState {
@@ -431,7 +430,7 @@ fn run(
                     provider_manifests: Vec::new(),
                     provider_bytes: 0,
                     turn_written: (0, 0),
-                    open_turns: 0,
+                    user_turn: None,
                 },
             );
             shed_stale(&dropped, &mut shed_candidates, |session_id| {
@@ -443,22 +442,32 @@ fn run(
         // session ever produces is written at the very end, so a crash, a kill, or a machine losing
         // power takes the whole recording with it -- and nothing is visible while the agent works.
         let boundary = completes_work(&event);
-        let turn_ended = matches!(*event, LineageEvent::TurnEnded);
 
         let finished = {
             let Some(state) = sessions.get_mut(&session_id) else {
                 continue;
             };
+            let mut turn_ended = false;
+            let mut user_turn_ended = false;
             match &*event {
-                LineageEvent::PromptSubmitted { agent_id: None, .. } => state.open_turns = 1,
-                LineageEvent::PromptSubmitted { .. } => state.open_turns += 1,
-                LineageEvent::TurnEnded => state.open_turns = state.open_turns.saturating_sub(1),
+                LineageEvent::PromptSubmitted {
+                    agent_id: None,
+                    turn,
+                    ..
+                } => state.user_turn = Some(turn.clone()),
+                LineageEvent::TurnEnded { turn } => {
+                    turn_ended = true;
+                    user_turn_ended = state.user_turn.as_ref().is_none_or(|user| user == turn);
+                    if user_turn_ended {
+                        state.user_turn = None;
+                    }
+                }
                 _ => {}
             }
             let finished = runtime.block_on(apply(state, *event, &at));
-            // Events queue behind the gateway wait and the re-signing, so only the outermost turn
-            // end pays for them.
-            if !finished && turn_ended && state.open_turns == 0 {
+            // Events queue behind the gateway wait and the re-signing, so only the user's turn end
+            // pays for them.
+            if !finished && user_turn_ended {
                 let linked = runtime.block_on(link_providers(state, &providers, false));
                 let recorded = (
                     state.recorder.statement_count(),
@@ -636,6 +645,7 @@ async fn apply(state: &mut SessionState, event: LineageEvent, at: &str) -> bool 
             source,
             agent_id,
             agent_kind,
+            ..
         } => {
             // The turn's instruction. Everything the agent does afterwards is downstream of it, so
             // it becomes the input the turn's activities hang from -- without it a manifest attests
