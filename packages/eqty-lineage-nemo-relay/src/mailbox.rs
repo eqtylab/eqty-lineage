@@ -14,13 +14,15 @@
 //! **Codex never closes its agent scope.** There is no `SessionEnd` in its plugin hook schema, so
 //! `SessionEnded` never arrives and a design that exported only on that event would record every
 //! Codex session and write none of them. Shutdown is therefore a real export path, not cleanup:
-//! dropping the mailbox flushes every session still open.
+//! dropping the mailbox flushes every session still open. Until then, each turn end brings the
+//! session's file up to date, gateway manifests included.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use integrity::cid::blake3::blake3_cid_raw_binary;
 use nemo_relay_plugin::{AnnotatedLlmRequest, AnnotatedLlmResponse};
@@ -134,9 +136,35 @@ struct SessionState {
     /// event queue, until events overflow it and are dropped. A recording that cannot be written is
     /// already lost; spending the session's throughput rediscovering that loses the rest with it.
     attempted_at: usize,
+    /// The provider manifests linked so far, merged into every write of this session's file.
+    provider_manifests: Vec<Json>,
+    /// Their size as JSON, which every write copies like a blob.
+    provider_bytes: usize,
+    /// `recorded()` at the last turn-end write.
+    turn_written: (usize, usize, usize),
+    /// While set, calls still missing after a turn end are asked about again whenever the queue is
+    /// idle, until this time.
+    relink_until: Option<Instant>,
+    /// The turn the last user prompt opened. Only its end means the agent waits for its user: a
+    /// spawned agent's turn opens inside it, and its end may never arrive here.
+    user_turn: Option<String>,
+    /// Turns opened for a spawned agent. Their ends can arrive after the user's turn has ended, so
+    /// they are known by id rather than by being inside it.
+    delegated_turns: HashSet<String>,
 }
 
 impl SessionState {
+    /// What changes when anything is recorded. Statements alone miss a turn's staged prompt and
+    /// answer; staged bytes miss a turn that repeats earlier content, which is stored once; and a
+    /// model call is held, not stated, until a seal.
+    fn recorded(&self) -> (usize, usize, usize) {
+        (
+            self.recorder.statement_count(),
+            self.recorder.blob_bytes(),
+            self.recorder.calls_held(),
+        )
+    }
+
     /// Who is doing the work right now: the sole live subagent, or the root agent.
     ///
     /// Recorded as metadata *on the activity*, never as one of its inputs. Putting an agent in
@@ -315,8 +343,8 @@ impl Drop for Mailbox {
     ///
     /// Joining rather than detaching is what makes this correct: the library can be unloaded
     /// immediately after the component is deactivated, and a detached thread would be writing
-    /// manifests into an address space that is being torn down. On Codex this is also the *only*
-    /// path that writes anything.
+    /// manifests into an address space that is being torn down. On Codex this is also the only
+    /// final export.
     fn drop(&mut self) {
         // Closing the channel is the shutdown signal; the worker's loop ends when it drains.
         self.sender = None;
@@ -391,7 +419,23 @@ fn run(
     let mut sessions: HashMap<String, SessionState> = HashMap::new();
     let mut shed_candidates: HashSet<String> = HashSet::new();
 
-    while let Ok(message) = receiver.recv() {
+    loop {
+        // Waiting with a timeout only while some session has a call the gateway may still record.
+        let relinking = sessions.values().any(|state| state.relink_until.is_some());
+        let message = match relinking {
+            false => match receiver.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            true => match receiver.recv_timeout(RELINK_EVERY) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => {
+                    relink_idle(&runtime, &mut sessions, &providers);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         let Message::Observed {
             session_id,
             at,
@@ -415,6 +459,12 @@ fn run(
                     turn_prompt_attributed: false,
                     live_subagents: Vec::new(),
                     turn_agent: None,
+                    provider_manifests: Vec::new(),
+                    provider_bytes: 0,
+                    turn_written: (0, 0, 0),
+                    user_turn: None,
+                    delegated_turns: HashSet::new(),
+                    relink_until: None,
                 },
             );
             shed_stale(&dropped, &mut shed_candidates, |session_id| {
@@ -431,9 +481,45 @@ fn run(
             let Some(state) = sessions.get_mut(&session_id) else {
                 continue;
             };
+            let mut turn_ended = false;
+            let mut user_turn_ended = false;
+            match &*event {
+                LineageEvent::PromptSubmitted {
+                    agent_id: None,
+                    turn,
+                    ..
+                } => state.user_turn = Some(turn.clone()),
+                LineageEvent::PromptSubmitted { turn, .. } => {
+                    state.delegated_turns.insert(turn.clone());
+                }
+                LineageEvent::TurnEnded { turn } => {
+                    turn_ended = true;
+                    // A turn that opened without a prompt is taken as the user's.
+                    user_turn_ended = !state.delegated_turns.remove(turn)
+                        && state.user_turn.as_ref().is_none_or(|user| user == turn);
+                    if user_turn_ended {
+                        state.user_turn = None;
+                    }
+                }
+                _ => {}
+            }
             let finished = runtime.block_on(apply(state, *event, &at));
-            if !finished && boundary {
-                runtime.block_on(checkpoint(state));
+            // Events queue behind the gateway wait and the re-signing, so only the user's turn end
+            // pays for them.
+            if !finished && user_turn_ended {
+                let linked = runtime.block_on(link_providers(state, &providers, Linking::TurnEnd));
+                // The gateway writes its record after its own work on the response, which can
+                // outlast the turn-end wait.
+                state.relink_until = (!providers.is_empty()
+                    && !state.recorder.provider_requests().is_empty())
+                .then(|| Instant::now() + provider::RECORD_WRITE);
+                let recorded = state.recorded();
+                if linked || recorded != state.turn_written {
+                    runtime.block_on(checkpoint(state, true));
+                    state.turn_written = recorded;
+                }
+            } else if !finished && (boundary || turn_ended) {
+                runtime.block_on(checkpoint(state, false));
             }
             finished
         };
@@ -600,6 +686,7 @@ async fn apply(state: &mut SessionState, event: LineageEvent, at: &str) -> bool 
             source,
             agent_id,
             agent_kind,
+            ..
         } => {
             // The turn's instruction. Everything the agent does afterwards is downstream of it, so
             // it becomes the input the turn's activities hang from -- without it a manifest attests
@@ -1272,37 +1359,44 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
-/// Write what has been recorded so far, so the session is not all-or-nothing.
+/// Write what has been recorded so far, so the session is not all-or-nothing. `now` skips the
+/// interval, for a turn end.
 ///
 /// The checkpoint carries no coverage node. That is the signal a reader needs: coverage states what
 /// a recording could not see, which is only knowable once it has stopped, so a manifest without one
 /// was written mid-session and may still grow.
-async fn checkpoint(state: &mut SessionState) {
+async fn checkpoint(state: &mut SessionState, now: bool) {
     let count = state.recorder.statement_count();
-    if count == state.attempted_at {
+    if count == state.attempted_at && !now {
         return;
     }
     // The first one happens as soon as there is anything to write: until a manifest exists on disk,
-    // a crash loses the session outright. After that the interval widens with the cost of a rewrite,
-    // because a snapshot copies the entire recording rather than the part that changed.
-    if state.attempted_at > 0 {
-        let interval =
-            CHECKPOINT_EVERY.max(state.recorder.blob_bytes() / CHECKPOINT_BYTES_PER_STATEMENT);
-        if count - state.attempted_at < interval {
+    // a crash loses the session outright. After that the interval widens with the cost of a rewrite:
+    // a snapshot copies the entire recording, and every model call so far is signed again.
+    if state.attempted_at > 0 && !now {
+        let interval = CHECKPOINT_EVERY
+            .max(
+                (state.recorder.blob_bytes() + state.provider_bytes)
+                    / CHECKPOINT_BYTES_PER_STATEMENT,
+            )
+            .max(state.recorder.calls_held());
+        if count.saturating_sub(state.attempted_at) < interval {
             return;
         }
     }
     // Pace failed snapshot attempts too, so repeated failures cannot trigger a rewrite per event.
     state.attempted_at = count;
-    let Ok(manifest) = state.recorder.snapshot().await else {
+    let Ok(manifest) = state.recorder.interim().await else {
         return;
     };
     // The signer's registration goes in here too. After a crash this may be the only copy, and
     // statements signed by a notary mean little without the evidence behind its key.
     let registration = state.recorder.signer_registration();
-    let merging = registration
-        .iter()
-        .map(|registration| (**registration).clone());
+    let merging = state.provider_manifests.iter().cloned().chain(
+        registration
+            .iter()
+            .map(|registration| (**registration).clone()),
+    );
     if let Ok((json, _)) = merged_json(&manifest, merging) {
         // The result is deliberately unused here: a checkpoint is superseded by the next one and by
         // the final export, so a failed one costs nothing a later write does not replace. It is the
@@ -1348,6 +1442,110 @@ fn shed_stale(
     }
 }
 
+/// When the gateway is asked about calls not linked yet.
+#[derive(Clone, Copy)]
+enum Linking {
+    /// The user's turn ended. Every call still missing is asked about.
+    TurnEnd,
+    /// The queue is idle after a turn end. Only calls the gateway may still be recording, for at
+    /// most this long.
+    Idle(Duration),
+    /// The session's last chance. Waits longest, and counts the calls that stay missing.
+    Export,
+}
+
+/// How often the idle queue asks again, and how long each round may hold it.
+const RELINK_EVERY: Duration = Duration::from_secs(1);
+const RELINK_BUDGET: Duration = Duration::from_secs(1);
+
+/// Ask again about each relinking session's recent calls, and rewrite its file if any was linked.
+///
+/// The round's budget is shared, so events never wait longer for more sessions, and split evenly,
+/// so every session is asked in every round.
+fn relink_idle(
+    runtime: &tokio::runtime::Runtime,
+    sessions: &mut HashMap<String, SessionState>,
+    providers: &[Provider],
+) {
+    let relinking = sessions
+        .values()
+        .filter(|state| state.relink_until.is_some())
+        .count();
+    let share = RELINK_BUDGET / u32::try_from(relinking.max(1)).unwrap_or(u32::MAX);
+    for state in sessions.values_mut() {
+        let Some(until) = state.relink_until else {
+            continue;
+        };
+        if runtime.block_on(link_providers(state, providers, Linking::Idle(share))) {
+            runtime.block_on(checkpoint(state, true));
+            state.turn_written = state.recorded();
+        }
+        let recent = state
+            .recorder
+            .provider_requests()
+            .iter()
+            .any(|(_, _, ended)| ended.elapsed() < provider::RECORD_WRITE);
+        if !recent || Instant::now() >= until {
+            state.relink_until = None;
+        }
+    }
+}
+
+/// Fetch the provider manifests of calls not linked yet, and link them. Returns whether any call
+/// was linked.
+///
+/// Not as each call ends: the gateway writes its record after the response, and the end of a turn
+/// is when nothing waits on this thread.
+async fn link_providers(state: &mut SessionState, providers: &[Provider], when: Linking) -> bool {
+    if providers.is_empty() {
+        return false;
+    }
+    let mut wanted = state.recorder.provider_requests();
+    if matches!(when, Linking::Idle(_)) {
+        wanted.retain(|(_, _, ended)| ended.elapsed() < provider::RECORD_WRITE);
+    }
+    if wanted.is_empty() {
+        return false;
+    }
+    let last = matches!(when, Linking::Export);
+    // Before export a 404 for a call that should be recorded by now gets one ask: it recurs at
+    // every turn end, and the export retries it properly.
+    let (budget, not_found) = match when {
+        Linking::TurnEnd => (provider::TURN_BUDGET, Duration::ZERO),
+        Linking::Idle(share) => (share, Duration::ZERO),
+        Linking::Export => (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET),
+    };
+    let mut linked_any = false;
+    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget, not_found).await;
+    for (relay_request_id, model, _) in wanted {
+        let Some(found) = fetched.remove(&relay_request_id) else {
+            if last
+                && let Some(provider) = providers
+                    .iter()
+                    .find(|provider| provider.serves(model.as_deref()))
+            {
+                state
+                    .recorder
+                    .note_provider_manifest_missing(provider.key().is_err());
+            }
+            continue;
+        };
+        let linked = state.recorder.link_provider(
+            &relay_request_id,
+            found.request_id,
+            found.client_request.as_deref(),
+            found.response.as_deref(),
+        );
+        if linked.is_ok() {
+            state.provider_bytes +=
+                serde_json::to_vec(&found.manifest).map_or(0, |json| json.len());
+            state.provider_manifests.push(found.manifest);
+            linked_any = true;
+        }
+    }
+    linked_any
+}
+
 fn export(
     runtime: &tokio::runtime::Runtime,
     session_id: &str,
@@ -1387,37 +1585,8 @@ fn export(
     };
     let checkpoint = state.path.clone();
 
-    // Fetch at export, not as each call ends. The gateway writes its record after the response,
-    // and waiting here does not hold up this session's next event.
-    let wanted = state.recorder.provider_requests();
-    let mut fetched = if providers.is_empty() {
-        HashMap::new()
-    } else {
-        runtime.block_on(provider::fetch_all(providers, wanted.clone()))
-    };
-    let mut provider_manifests = Vec::new();
-    for (relay_request_id, model, _) in wanted {
-        let Some(found) = fetched.remove(&relay_request_id) else {
-            if let Some(provider) = providers
-                .iter()
-                .find(|provider| provider.serves(model.as_deref()))
-            {
-                state
-                    .recorder
-                    .note_provider_manifest_missing(provider.key().is_err());
-            }
-            continue;
-        };
-        let linked = state.recorder.link_provider(
-            &relay_request_id,
-            found.request_id,
-            found.client_request.as_deref(),
-            found.response.as_deref(),
-        );
-        if linked.is_ok() {
-            provider_manifests.push(found.manifest);
-        }
-    }
+    runtime.block_on(link_providers(&mut state, providers, Linking::Export));
+    let mut provider_manifests = std::mem::take(&mut state.provider_manifests);
 
     // Read after finishing, which can still fall back and so drop the registration.
     let Ok((manifest, registration)) =

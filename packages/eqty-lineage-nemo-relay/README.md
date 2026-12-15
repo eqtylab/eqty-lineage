@@ -92,8 +92,12 @@ verifier can check the hardware behind the key.
   seconds for it. If the notary cannot be reached, gives an error, or takes more than 5 seconds to
   sign, the plugin prints a warning and signs with a software key until Relay restarts. Nothing is
   left unsigned: the statement being signed is signed again with the software key. The manifest's
-  coverage shows `NotaryUnavailable`, and `SigningFailed` counts the notary's failed signatures.
-- Every statement is a request to the notary, so a remote notary slows recording down.
+  coverage shows `NotaryUnavailable`, and `SigningFailed` counts the notary's failed signatures on
+  statements the manifest keeps. A failure while a turn end re-signs the session switches to the
+  software key all the same, but is not counted.
+- Every statement is a request to the notary, so a remote notary slows recording down. The file
+  is rewritten at every turn end that recorded something, and each rewrite signs every model call
+  of the session again.
 
 On Linux the plugin needs OpenSSL 3 (`libssl.so.3`) installed, whether or not a notary is used.
 
@@ -105,23 +109,31 @@ nemo-relay claude
 ```
 
 Everything after `--` goes to the agent, for example `nemo-relay claude -- -p "<prompt>"`. When the
-session ends, its manifest is in `manifest_dir`. Codex has no session-end event, so its manifest is
-written when Relay shuts down.
+session ends, its manifest is in `manifest_dir`. The file is also brought up to date at the end of
+every turn, with the gateway manifests that are ready by then. A gateway manifest that is not ready yet is
+asked for again while the agent waits, for up to 10 s, and otherwise follows at a later turn end. Codex has no session-end event, so its final manifest, the
+one with the coverage node, is written when Relay shuts down.
 
 ### Through a model gateway
 
-To send the agent's model calls through a gateway such as LiteLLM, give Relay the gateway's address
-and key:
+To send the agent's model calls through a gateway such as LiteLLM, put the gateway key in
+`EQTY_GATEWAY_KEY`, then give Relay the gateway's address and the key in the variable the agent
+reads:
 
 ```bash
+export EQTY_GATEWAY_KEY=<gateway key>   # read by this plugin
+
 # Codex
-OPENAI_API_KEY=<gateway key> \
+OPENAI_API_KEY="$EQTY_GATEWAY_KEY" \
   nemo-relay --openai-base-url http://localhost:4000/v1 codex -- -m <model>
 
 # Claude Code
-ANTHROPIC_API_KEY=<gateway key> \
+ANTHROPIC_API_KEY="$EQTY_GATEWAY_KEY" \
   nemo-relay --anthropic-base-url http://localhost:4000 claude -- --model <model>
 ```
+
+Relay does not show a plugin the agent's key, so the plugin reads its own copy from the variable
+named by `api_key_env` (below).
 
 The OpenAI address ends in `/v1`; the Anthropic one does not. `NEMO_RELAY_OPENAI_BASE_URL` and
 `NEMO_RELAY_ANTHROPIC_BASE_URL` work in place of the flags. Codex always sends `prompt_cache_key` and
@@ -136,14 +148,14 @@ merges it into the session's manifest, and links each call to it.
 ```toml
 [[plugins.dynamic.config.provider_manifests]]
 base_url    = "http://localhost:4000"
-api_key_env = "OPENAI_API_KEY"     # ANTHROPIC_API_KEY for Claude Code
+api_key_env = "EQTY_GATEWAY_KEY"
 models      = ["gpt-6-astra-*"]    # leave out to ask about every model
 ```
 
 | Key | Required | Meaning |
 |---|---|---|
 | `base_url` | yes | The gateway's address. `https://`, or `http://` only to `localhost`, `127.0.0.1` or `::1`, because the key is sent to it. |
-| `api_key_env` | no | The environment variable holding the gateway key: the same one you gave Relay. Leave it out only if the gateway needs no key. |
+| `api_key_env` | no | The environment variable holding the gateway key, such as `EQTY_GATEWAY_KEY`. Leave it out for a gateway that takes no key: no key is sent then. |
 | `models` | no | Model names to ask this gateway about, as glob patterns, matched against the model the agent asked for. |
 
 List only models that go through this gateway; the plugin sees a call's model name, not where it
@@ -160,7 +172,7 @@ Each manifest has a coverage node that counts what happened to the calls that ma
 |---|---|
 | `ProviderManifestMerged` | Fetched, merged and linked. |
 | `ProviderManifestMissing` | The gateway had no manifest for the call, could not be reached, or did not answer in time. |
-| `ProviderKeyUnset` | The variable in `api_key_env` was not set where Relay runs, so nothing was sent. |
+| `ProviderKeyUnset` | The variable named in `api_key_env` was not set where Relay runs, so nothing was sent. Relay also prints a `provider_manifests.key_unset` warning when it loads the plugin. |
 
 None of the three means no call matched a block.
 

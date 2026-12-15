@@ -110,11 +110,19 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
 
     let (config, codes) = parse(json!({ "provider_manifests": [{
         "base_url": "http://localhost:4000",
-        "api_key_env": "OPENAI_API_KEY",
+        // Set wherever tests run, so the entry draws no unset-key warning.
+        "api_key_env": "PATH",
         "models": ["gpt-*"],
     }] }));
     assert!(codes.is_empty(), "a complete entry is valid: {codes:?}");
     assert_eq!(config.provider_manifests[0].models, ["gpt-*"]);
+
+    let (config, codes) = parse(json!({ "provider_manifests": [{ "base_url": "https://h" }] }));
+    assert!(codes.is_empty(), "{codes:?}");
+    assert_eq!(
+        config.provider_manifests[0].api_key_env, None,
+        "no key is sent to a gateway the config names none for"
+    );
 
     for broken in [
         json!([{ "api_key_env": "K" }]),
@@ -122,7 +130,10 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         // The key would cross the network in clear.
         json!([{ "base_url": "http://gateway.internal:4000" }]),
         json!([{ "base_url": "http://" }]),
+        json!([{ "base_url": "https://h", "api_key_env": 1 }]),
+        // A broken template, not a request for no key.
         json!([{ "base_url": "https://h", "api_key_env": "" }]),
+        json!([{ "base_url": "https://h", "api_key_env": " " }]),
         json!([{ "base_url": "https://h", "models": "gpt-*" }]),
         // A misspelt filter must not widen to every model.
         json!([{ "base_url": "https://h", "model": ["gpt-*"] }]),
@@ -141,4 +152,18 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         let (_, codes) = parse(json!({ "provider_manifests": [{ "base_url": local }] }));
         assert!(codes.is_empty(), "{local}: {codes:?}");
     }
+}
+
+#[test]
+fn a_gateway_key_variable_that_is_unset_is_warned_about_but_kept() {
+    let (config, codes) = parse(json!({ "provider_manifests": [{
+        "base_url": "https://h",
+        "api_key_env": "EQTY_LINEAGE_TEST_VARIABLE_NEVER_SET",
+    }] }));
+    assert_eq!(codes, ["provider_manifests.key_unset"]);
+    assert_eq!(
+        config.provider_manifests.len(),
+        1,
+        "it may be set by the time a session runs"
+    );
 }

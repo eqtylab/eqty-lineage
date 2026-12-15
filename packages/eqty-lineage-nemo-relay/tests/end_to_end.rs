@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use eqty_lineage_nemo_relay::{
     LineageSession, MANIFEST_MARK, Mailbox, ManifestAnnounced, ManifestMark, Policy, Provider,
-    SessionFinished, SessionRouter, SignerFactory, classify, decode_event, session_factory,
+    Recorder, SessionFinished, SessionRouter, SignerFactory, classify, decode_event,
+    session_factory,
 };
 use integrity::cid::blake3::blake3_cid_raw_binary;
 use integrity::lineage::models::manifest::Manifest;
@@ -3846,6 +3847,745 @@ fn a_provider_manifest_is_merged_whole_and_joined_to_its_call() {
     );
 }
 
+/// One gateway call that then waits, with its turn closed, under a turn scope called `turn_name`.
+fn a_turn_through_the_gateway(session: &str, turn_name: &str, agent_kind: &str) -> Vec<Event> {
+    let mut events = vec![mark(
+        session,
+        "01a040aa-0000-0000-0000-0000000000f0",
+        "01a040aa-0000-0000-0000-0000000000f0",
+        "session.start",
+        serde_json::json!({ "agent_kind": agent_kind }),
+    )];
+    events.extend(call_sent_as(session, "relay-request-7"));
+    let turn = events[1].uuid().to_string();
+    let root = events[1]
+        .parent_uuid()
+        .expect("the turn has a parent")
+        .to_string();
+    events.push(turn_scope(session, &turn, &root, "end"));
+    events
+        .into_iter()
+        .map(|event| {
+            let mut raw = serde_json::to_value(&event).expect("an event serializes");
+            if raw["name"] == "claude-code-turn" {
+                raw["name"] = turn_name.into();
+            }
+            raw["metadata"]["agent_kind"] = agent_kind.into();
+            decode_event(&raw.to_string()).expect("and decodes again")
+        })
+        .collect()
+}
+
+#[test]
+fn a_turn_end_writes_the_gateway_manifest_before_the_session_ends() {
+    // Codex never ends its session, so a turn end is the last word it gives until Relay exits.
+    // Claude Code ends turns the same way, and its file is brought up to date between them too.
+    for (turn_name, agent_kind, tag) in [
+        ("codex-turn", "codex", "c1"),
+        ("claude-code-turn", "claude-code", "c2"),
+    ] {
+        let (theirs, asked, answered) = provider_manifest();
+        let served = theirs.to_string();
+        let (base_url, seen) = gateway(move |path, _| match path {
+            "/integrity/logs/by-client-request-id/relay-request-7" => (
+                200,
+                r#"{"status":"ready","request_id":"provider-7"}"#.into(),
+            ),
+            "/integrity/manifest/provider-7" => (200, served.clone()),
+            _ => (500, "{}".into()),
+        });
+        let session = format!("01a040aa-0000-0000-0000-0000000000{tag}");
+        let into = TempDir::new().expect("a temp dir");
+        let router = Arc::new(Mutex::new(SessionRouter::new()));
+        let mailbox = Mailbox::start_with_providers(
+            into.path().to_path_buf(),
+            policy(),
+            signer_factory(),
+            forget_with(&router),
+            ignore_marks(),
+            vec![Provider {
+                base_url,
+                api_key_env: None,
+                models: Vec::new(),
+            }],
+        );
+        for event in a_turn_through_the_gateway(&session, turn_name, agent_kind) {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+
+        // The mailbox stays open: this is the file as it stands while the agent waits for its user.
+        let path = await_manifests(&into, 1).remove(0);
+        let mut waiting = serde_json::Value::Null;
+        for _ in 0..300 {
+            waiting = serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+            if waiting["statements"].to_string().contains(&asked) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let statements = waiting["statements"].as_object().expect("statements");
+        for (id, statement) in theirs["statements"].as_object().expect("their statements") {
+            assert_eq!(
+                statements.get(id),
+                Some(statement),
+                "{turn_name}: the gateway's statements are in"
+            );
+        }
+        let links = statements
+            .values()
+            .map(|statement| statement.to_string())
+            .filter(|statement| statement.contains("ComputationRegistration"))
+            .filter(|statement| statement.contains(&asked) || statement.contains(&answered))
+            .filter(|statement| {
+                !theirs["statements"]
+                    .to_string()
+                    .contains(statement.as_str())
+            })
+            .count();
+        assert_eq!(
+            links, 2,
+            "{turn_name}: both bridges to the gateway's nodes are in"
+        );
+        let blobs = decoded_blobs(&path);
+        assert!(
+            blobs.contains("\"prompts\""),
+            "{turn_name}: and the conversation they join"
+        );
+        assert!(
+            !blobs.contains("\"EventsDropped\""),
+            "{turn_name}: still no coverage node, since the session may go on"
+        );
+
+        drop(mailbox);
+        let finished: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+        assert!(coverage_of(&finished).contains("\"ProviderManifestMerged\":1"));
+        let seen = seen.lock().expect("the hits lock");
+        assert_eq!(
+            seen.iter()
+                .filter(|hit| hit.starts_with("/integrity/manifest/"))
+                .count(),
+            1,
+            "{turn_name}: a call linked at its turn end is not fetched again at exit: {seen:?}"
+        );
+    }
+}
+
+/// `call_sent_as`, renumbered so a second call in the same session is a different call.
+fn second_call_sent_as(session: &str, relay_request_id: &str) -> Vec<Event> {
+    let tag = &session[session.len() - 2..];
+    call_sent_as(session, relay_request_id)
+        .into_iter()
+        .map(|event| {
+            let raw = serde_json::to_string(&event)
+                .expect("an event serializes")
+                .replace(&format!("a{tag}1"), &format!("a{tag}3"))
+                .replace(&format!("a{tag}2"), &format!("a{tag}4"));
+            decode_event(&raw).expect("and decodes again")
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_recorded_after_the_retries_stop_is_linked_at_the_next_turn_end() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    // The first call's record appears 12 s in, after the retries that follow its turn end.
+    let started = std::time::Instant::now();
+    let asked_late = Arc::new(Mutex::new(Vec::new()));
+    let asks = Arc::clone(&asked_late);
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-a" => {
+            asks.lock().unwrap().push(started.elapsed());
+            if started.elapsed() < std::time::Duration::from_secs(12) {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    r#"{"status":"ready","request_id":"provider-a"}"#.into(),
+                )
+            }
+        }
+        "/integrity/logs/by-client-request-id/relay-request-b" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-b"}"#.into(),
+        ),
+        "/integrity/manifest/provider-a" | "/integrity/manifest/provider-b" => {
+            (200, served.clone())
+        }
+        _ => (500, "{}".into()),
+    });
+
+    let session = "01a040aa-0000-0000-0000-0000000000c3";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |events: Vec<Event>| {
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    let with_turn_end = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        events
+    };
+
+    send(with_turn_end(call_sent_as(session, "relay-request-a")));
+    std::thread::sleep(std::time::Duration::from_secs(14));
+    send(with_turn_end(second_call_sent_as(
+        session,
+        "relay-request-b",
+    )));
+
+    let path = await_manifests(&into, 1).remove(0);
+    let mut linked = Vec::new();
+    for _ in 0..300 {
+        linked = metadata_nodes(&path)
+            .into_iter()
+            .filter(|node| node["computation_type"] == "provider_link")
+            .filter_map(|node| node["relayRequestId"].as_str().map(str::to_string))
+            .collect();
+        if linked.len() == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    linked.sort();
+    assert_eq!(
+        linked,
+        [
+            "relay-request-a",
+            "relay-request-a",
+            "relay-request-b",
+            "relay-request-b"
+        ],
+        "the call its turn end missed is linked at the next turn end, before the session ends"
+    );
+    // Asking stops 10 s after the call ended, when the gateway should have recorded it; the second
+    // turn starts at 14 s.
+    let asks = asked_late.lock().unwrap().clone();
+    let quiet =
+        asks[0] + std::time::Duration::from_millis(11_500)..std::time::Duration::from_secs(14);
+    assert!(
+        !asks.iter().any(|at| quiet.contains(at)),
+        "the retries after a turn end stop: {asks:?}"
+    );
+    drop(mailbox);
+}
+
+#[test]
+fn only_the_end_of_the_users_turn_links_the_gateway_whether_or_not_a_delegated_end_arrives() {
+    for (delegated_end_arrives, tag) in [(true, "c7"), (false, "c8")] {
+        let (theirs, asked, _) = provider_manifest();
+        let served = theirs.to_string();
+        let (base_url, seen) = gateway(move |path, _| match path {
+            "/integrity/logs/by-client-request-id/relay-request-d" => (
+                200,
+                r#"{"status":"ready","request_id":"provider-d"}"#.into(),
+            ),
+            "/integrity/manifest/provider-d" => (200, served.clone()),
+            _ => (500, "{}".into()),
+        });
+        let session = format!("01a040aa-0000-0000-0000-0000000000{tag}");
+        let into = TempDir::new().expect("a temp dir");
+        let router = Arc::new(Mutex::new(SessionRouter::new()));
+        let mailbox = Mailbox::start_with_providers(
+            into.path().to_path_buf(),
+            policy(),
+            signer_factory(),
+            forget_with(&router),
+            ignore_marks(),
+            vec![Provider {
+                base_url,
+                api_key_env: None,
+                models: Vec::new(),
+            }],
+        );
+        let send = |events: Vec<Event>| {
+            for event in events {
+                let Some(session_id) = router.lock().expect("the router lock").attribute(&event)
+                else {
+                    continue;
+                };
+                if let Some(lineage) = classify(&event) {
+                    mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+                }
+            }
+        };
+
+        // The user's turn opens, then Codex opens one for the agent it spawned, inside it.
+        let mut events = call_sent_as(&session, "relay-request-d");
+        let user_turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events[0] = turn_with_prompt(&session, &user_turn, &root, "summarize this repository");
+        let delegated = format!("01a040aa-0000-0000-0000-0000000d{tag}d1");
+        let mut spawned = serde_json::to_value(turn_with_prompt(
+            &session,
+            &delegated,
+            &root,
+            "list the files",
+        ))
+        .expect("an event serializes");
+        spawned["metadata"]["agent_id"] = "agent-1".into();
+        events.insert(
+            1,
+            decode_event(&spawned.to_string()).expect("and decodes again"),
+        );
+        if delegated_end_arrives {
+            events.push(turn_scope(&session, &delegated, &root, "end"));
+        }
+        send(events);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(
+            seen.lock().expect("the hits lock").is_empty(),
+            "a spawned agent's turn end does not wait on the gateway"
+        );
+
+        send(vec![turn_scope(&session, &user_turn, &root, "end")]);
+        let path = await_manifests(&into, 1).remove(0);
+        let mut linked = false;
+        for _ in 0..300 {
+            linked = fs::read_to_string(&path).is_ok_and(|json| json.contains(&asked));
+            if linked {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            linked,
+            "the user's turn end links the gateway (delegated end arrived: {delegated_end_arrives})"
+        );
+        drop(mailbox);
+    }
+}
+
+#[test]
+fn a_spawned_agents_turn_that_ends_after_the_users_does_not_ask_the_gateway() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    let (base_url, seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-l" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-l"}"#.into(),
+        ),
+        "/integrity/manifest/provider-l" => (200, served.clone()),
+        _ => (404, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000cd";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |events: Vec<Event>| {
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+
+    let mut events = call_sent_as(session, "relay-request-l");
+    let user_turn = events[0].uuid().to_string();
+    let root = events[0].parent_uuid().expect("a parent").to_string();
+    events[0] = turn_with_prompt(session, &user_turn, &root, "summarize this repository");
+    let delegated = "01a040aa-0000-0000-0000-0000000dcdd1";
+    let mut spawned = serde_json::to_value(turn_with_prompt(
+        session,
+        delegated,
+        &root,
+        "list the files",
+    ))
+    .expect("an event serializes");
+    spawned["metadata"]["agent_id"] = "agent-1".into();
+    events.insert(
+        1,
+        decode_event(&spawned.to_string()).expect("and decodes again"),
+    );
+    events.push(turn_scope(session, &user_turn, &root, "end"));
+    send(events);
+    let linked = || {
+        seen.lock()
+            .expect("the hits lock")
+            .iter()
+            .any(|hit| hit.starts_with("/integrity/manifest/provider-l"))
+    };
+    for _ in 0..100 {
+        if linked() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(linked(), "the user's turn end links its call");
+
+    // The spawned agent makes one more call, then its turn ends, after the user's.
+    let mut late = second_call_sent_as(session, "relay-request-late");
+    late.push(turn_scope(session, delegated, &root, "end"));
+    send(late);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        !seen
+            .lock()
+            .expect("the hits lock")
+            .iter()
+            .any(|hit| hit.contains("relay-request-late")),
+        "a spawned agent's turn end is not taken for the user's"
+    );
+    drop(mailbox);
+}
+
+#[test]
+fn a_record_ready_after_the_turn_end_wait_is_linked_while_the_agent_waits() {
+    // The gateway finishes its own work on the response 5 s after it is first asked, after the
+    // turn end has stopped asking, and no further turn comes.
+    let (theirs, asked, _) = provider_manifest();
+    let served = theirs.to_string();
+    let first_ask = std::sync::OnceLock::new();
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-w" => {
+            let first_ask = first_ask.get_or_init(std::time::Instant::now);
+            if first_ask.elapsed() < std::time::Duration::from_secs(5) {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    r#"{"status":"ready","request_id":"provider-w"}"#.into(),
+                )
+            }
+        }
+        "/integrity/manifest/provider-w" => (200, served.clone()),
+        _ => (500, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000c9";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let mut events = call_sent_as(session, "relay-request-w");
+    let turn = events[0].uuid().to_string();
+    let root = events[0].parent_uuid().expect("a parent").to_string();
+    events.push(turn_scope(session, &turn, &root, "end"));
+    for event in events {
+        let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+            continue;
+        };
+        if let Some(lineage) = classify(&event) {
+            mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+        }
+    }
+
+    let path = await_manifests(&into, 1).remove(0);
+    let mut linked = false;
+    for _ in 0..150 {
+        linked = fs::read_to_string(&path).is_ok_and(|json| json.contains(&asked));
+        if linked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(linked, "the call is linked before the session ends");
+    drop(mailbox);
+}
+
+#[test]
+fn an_idle_round_holds_the_queue_for_one_budget_however_many_sessions_wait() {
+    // Each session's first ask is refused, so its turn end returns at once; every later ask is a
+    // 404, which an idle round retries until its budget is spent.
+    let started = std::time::Instant::now();
+    let asks: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
+    let log = Arc::clone(&asks);
+    let (base_url, _seen) = gateway(move |path, _| {
+        let Some(id) = path.strip_prefix("/integrity/logs/by-client-request-id/") else {
+            return (500, "{}".into());
+        };
+        let mut log = log.lock().unwrap();
+        let first = !log.iter().any(|(seen, _)| seen == id);
+        log.push((id.to_string(), started.elapsed()));
+        if first {
+            (500, "{}".into())
+        } else {
+            (404, "{}".into())
+        }
+    });
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    for (session, id) in [
+        ("01a040aa-0000-0000-0000-0000000000cb", "relay-request-ia"),
+        ("01a040aa-0000-0000-0000-0000000000cc", "relay-request-ib"),
+    ] {
+        let mut events = call_sent_as(session, id);
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(9));
+    // The export's asks wait longer, by design.
+    let idle_until = started.elapsed();
+    drop(mailbox);
+
+    // Rounds are a second apart; the asks inside one are closer than that.
+    let asks = asks.lock().unwrap().clone();
+    let mut rounds: Vec<Vec<(String, std::time::Duration)>> = Vec::new();
+    for ask in asks.into_iter().skip(2).filter(|(_, at)| *at < idle_until) {
+        match rounds.last_mut() {
+            Some(round)
+                if ask.1 - round.last().unwrap().1 < std::time::Duration::from_millis(800) =>
+            {
+                round.push(ask)
+            }
+            _ => rounds.push(vec![ask]),
+        }
+    }
+    let both: Vec<_> = rounds
+        .iter()
+        .filter(|round| round.iter().any(|(id, _)| id.ends_with("ia")))
+        .filter(|round| round.iter().any(|(id, _)| id.ends_with("ib")))
+        .collect();
+    assert!(
+        !both.is_empty(),
+        "some round asks about both sessions: {rounds:?}"
+    );
+    for round in both {
+        let span = round.last().unwrap().1 - round[0].1;
+        assert!(
+            span < std::time::Duration::from_millis(900),
+            "a round is bounded by one budget, not one per session: {round:?}"
+        );
+    }
+}
+
+#[test]
+fn a_turn_that_repeats_the_last_one_word_for_word_is_still_written() {
+    // The same prompt and answer again add no blob bytes, being stored once, and the call is held
+    // rather than stated until a seal.
+    let session = "01a040aa-0000-0000-0000-0000000000ca";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+    );
+    let send = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    // Identical calls share their metadata node, so the call shows as more statements.
+    let statements_in = |path: &std::path::Path| {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|manifest| manifest["statements"].as_object().map(|all| all.len()))
+            .unwrap_or(0)
+    };
+    let has_call = |path: &std::path::Path| {
+        metadata_nodes(path)
+            .iter()
+            .any(|node| node["computation_type"] == "model_call")
+    };
+
+    send(call_sent_as(session, "relay-request-x"));
+    let path = await_manifests(&into, 1).remove(0);
+    for _ in 0..100 {
+        if has_call(&path) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let first = statements_in(&path);
+    send(second_call_sent_as(session, "relay-request-x"));
+    let mut now = first;
+    for _ in 0..50 {
+        now = statements_in(&path);
+        if now > first {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(now > first, "the second turn end writes the repeated call");
+    drop(mailbox);
+}
+
+#[test]
+fn two_calls_sharing_a_relay_request_id_are_each_linked_once() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-r" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-r"}"#.into(),
+        ),
+        "/integrity/manifest/provider-r" => (200, served.clone()),
+        _ => (500, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000c6";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    send(call_sent_as(session, "relay-request-r"));
+    send(second_call_sent_as(session, "relay-request-r"));
+    drop(mailbox);
+
+    let path = await_manifests(&into, 1).remove(0);
+    let finished: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+    assert!(
+        coverage_of(&finished).contains("\"ProviderManifestMerged\":2"),
+        "the second call is linked, and the first is not linked again: {}",
+        coverage_of(&finished)
+    );
+}
+
+#[test]
+fn a_signature_that_fails_in_a_discarded_seal_is_not_counted() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let one_call = |recorder: &mut Recorder| {
+        runtime
+            .block_on(recorder.record_model_call(
+                Some("test-model"),
+                None,
+                b"hi",
+                Some(b"hello"),
+                None,
+                serde_json::json!({}),
+                serde_json::json!({ "computation_type": "model_call" }),
+                None,
+            ))
+            .expect("the call records");
+    };
+
+    let (url, signed) = notary_counting(usize::MAX, false);
+    let mut recorder = Recorder::new(session_factory(Some(url))().expect("a session"), policy());
+    one_call(&mut recorder);
+    let before_seal = signed.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The notary fails at the first signature of the interim seal.
+    let mut recorder = Recorder::new(
+        session_factory(Some(notary(before_seal, false)))().expect("a session"),
+        policy(),
+    );
+    one_call(&mut recorder);
+    runtime
+        .block_on(recorder.interim())
+        .expect("an interim manifest");
+    let manifest = runtime.block_on(recorder.finish(None)).expect("a manifest");
+    let manifest = serde_json::to_value(&manifest).expect("it serializes");
+
+    let coverage = coverage_of(&manifest);
+    assert!(
+        coverage.contains("\"NotaryUnavailable\":1"),
+        "the fallback stands: {coverage}"
+    );
+    assert!(
+        !coverage.contains("SigningFailed"),
+        "the failed signature was on a statement thrown away: {coverage}"
+    );
+}
+
 #[test]
 fn a_call_with_no_provider_manifest_says_so() {
     let (base_url, _seen) = gateway(|_, _| (200, r#"{"status":"failed","request_id":"x"}"#.into()));
@@ -4233,7 +4973,6 @@ fn a_notary_that_stops_signing_mid_session_still_leaves_a_manifest() {
     );
     let coverage = coverage_of(&ours);
     assert!(coverage.contains("\"NotaryUnavailable\":1"), "{coverage}");
-    assert!(coverage.contains("\"SigningFailed\":1"), "{coverage}");
     let issuers: std::collections::HashSet<_> = of_type(&ours, "CredentialRegistration")
         .map(|statement| {
             statement["credential"]["issuer"]
@@ -4267,7 +5006,6 @@ fn a_notary_that_hangs_mid_session_is_given_up_on() {
     );
     let coverage = coverage_of(&ours);
     assert!(coverage.contains("\"NotaryUnavailable\":1"), "{coverage}");
-    assert!(coverage.contains("\"SigningFailed\":1"), "{coverage}");
 }
 
 #[test]

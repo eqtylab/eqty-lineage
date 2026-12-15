@@ -129,7 +129,23 @@ impl Config {
                 .as_array()
                 .map(|entries| entries.iter().map(provider).collect::<Option<Vec<_>>>())
             {
-                Some(Some(providers)) => config.provider_manifests = providers,
+                Some(Some(providers)) => {
+                    // A warning, since the variable may be set by the time a session runs. Without
+                    // it the only sign is ProviderKeyUnset in each manifest's coverage.
+                    for provider in providers.iter().filter(|provider| provider.key().is_err()) {
+                        diagnostics.push(warning(
+                            "provider_manifests.key_unset",
+                            "provider_manifests",
+                            &format!(
+                                "{} is not set, so {} is not asked for manifests; set it, or leave \
+                                 api_key_env out for a gateway that takes no key",
+                                provider.api_key_env.as_deref().unwrap_or_default(),
+                                provider.base_url,
+                            ),
+                        ));
+                    }
+                    config.provider_manifests = providers;
+                }
                 _ => diagnostics.push(error(
                     "provider_manifests.invalid",
                     "provider_manifests",
@@ -160,8 +176,10 @@ fn provider(entry: &Json) -> Option<Provider> {
     if !is_safe_base_url(base_url) {
         return None;
     }
+    // Left out means no key: a key is sent only to a gateway the config names it for. Blank is
+    // refused, since it is what an unexpanded template leaves.
     let api_key_env = match entry.get("api_key_env") {
-        Some(name) => Some(name.as_str().filter(|name| !name.trim().is_empty())?),
+        Some(name) => Some(name.as_str().filter(|name| !name.trim().is_empty())?.trim()),
         None => None,
     };
     let models = match entry.get("models") {

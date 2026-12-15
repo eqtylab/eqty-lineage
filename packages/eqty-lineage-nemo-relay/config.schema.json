@@ -48,7 +48,8 @@
           "api_key_env": {
             "type": "string",
             "minLength": 1,
-            "description": "Environment variable holding the gateway key, read by the Relay process. Use the variable Relay takes the agent's key from (OPENAI_API_KEY for nemo-relay codex), so both present the same key. Omit for a gateway that serves manifests without one."
+            "pattern": "\\S",
+            "description": "Environment variable holding the gateway key, read by the Relay process, for example EQTY_GATEWAY_KEY. Pass the same key to the agent (OPENAI_API_KEY=\"$EQTY_GATEWAY_KEY\" or ANTHROPIC_API_KEY=\"$EQTY_GATEWAY_KEY\"). Omit for a gateway that serves manifests without a key: no key is sent then."
           },
           "models": {
             "type": "array",
