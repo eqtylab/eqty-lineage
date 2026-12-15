@@ -150,8 +150,7 @@ impl Config {
                     "provider_manifests.invalid",
                     "provider_manifests",
                     "provider_manifests must be an array of tables, each with an https base_url \
-                     (http only to localhost), and optionally api_key_env (a string: \
-                     EQTY_GATEWAY_KEY when left out, empty for no key) \
+                     (http only to localhost), and optionally api_key_env (a non-empty string) \
                      and models (an array of strings)",
                 )),
             }
@@ -160,10 +159,6 @@ impl Config {
         (config, diagnostics)
     }
 }
-
-/// The variable the gateway key is read from when an entry names none. One name for every agent,
-/// since each agent reads its own key from a different variable.
-pub const GATEWAY_KEY: &str = "EQTY_GATEWAY_KEY";
 
 /// Parse one `provider_manifests` entry. Returns `None` if any part of it is malformed.
 ///
@@ -181,15 +176,11 @@ fn provider(entry: &Json) -> Option<Provider> {
     if !is_safe_base_url(base_url) {
         return None;
     }
-    // Exactly empty says the gateway takes no key. Blank is refused: it is what an unexpanded
-    // template leaves, and would send requests without the key.
+    // Left out means no key: a key is sent only to a gateway the config names it for. Blank is
+    // refused, since it is what an unexpanded template leaves.
     let api_key_env = match entry.get("api_key_env") {
-        Some(name) => match name.as_str()? {
-            "" => None,
-            name if name.trim().is_empty() => return None,
-            name => Some(name.trim()),
-        },
-        None => Some(GATEWAY_KEY),
+        Some(name) => Some(name.as_str().filter(|name| !name.trim().is_empty())?.trim()),
+        None => None,
     };
     let models = match entry.get("models") {
         Some(models) => models

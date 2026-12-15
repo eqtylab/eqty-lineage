@@ -4246,6 +4246,157 @@ fn a_record_ready_after_the_turn_end_wait_is_linked_while_the_agent_waits() {
 }
 
 #[test]
+fn an_idle_round_holds_the_queue_for_one_budget_however_many_sessions_wait() {
+    // Each session's first ask is refused, so its turn end returns at once; every later ask is a
+    // 404, which an idle round retries until its budget is spent.
+    let started = std::time::Instant::now();
+    let asks: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
+    let log = Arc::clone(&asks);
+    let (base_url, _seen) = gateway(move |path, _| {
+        let Some(id) = path.strip_prefix("/integrity/logs/by-client-request-id/") else {
+            return (500, "{}".into());
+        };
+        let mut log = log.lock().unwrap();
+        let first = !log.iter().any(|(seen, _)| seen == id);
+        log.push((id.to_string(), started.elapsed()));
+        if first {
+            (500, "{}".into())
+        } else {
+            (404, "{}".into())
+        }
+    });
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    for (session, id) in [
+        ("01a040aa-0000-0000-0000-0000000000cb", "relay-request-ia"),
+        ("01a040aa-0000-0000-0000-0000000000cc", "relay-request-ib"),
+    ] {
+        let mut events = call_sent_as(session, id);
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(9));
+    // The export's asks wait longer, by design.
+    let idle_until = started.elapsed();
+    drop(mailbox);
+
+    // Rounds are a second apart; the asks inside one are closer than that.
+    let asks = asks.lock().unwrap().clone();
+    let mut rounds: Vec<Vec<(String, std::time::Duration)>> = Vec::new();
+    for ask in asks.into_iter().skip(2).filter(|(_, at)| *at < idle_until) {
+        match rounds.last_mut() {
+            Some(round)
+                if ask.1 - round.last().unwrap().1 < std::time::Duration::from_millis(800) =>
+            {
+                round.push(ask)
+            }
+            _ => rounds.push(vec![ask]),
+        }
+    }
+    let both: Vec<_> = rounds
+        .iter()
+        .filter(|round| round.iter().any(|(id, _)| id.ends_with("ia")))
+        .filter(|round| round.iter().any(|(id, _)| id.ends_with("ib")))
+        .collect();
+    assert!(
+        !both.is_empty(),
+        "some round asks about both sessions: {rounds:?}"
+    );
+    for round in both {
+        let span = round.last().unwrap().1 - round[0].1;
+        assert!(
+            span < std::time::Duration::from_millis(900),
+            "a round is bounded by one budget, not one per session: {round:?}"
+        );
+    }
+}
+
+#[test]
+fn a_turn_that_repeats_the_last_one_word_for_word_is_still_written() {
+    // The same prompt and answer again add no blob bytes, being stored once, and the call is held
+    // rather than stated until a seal.
+    let session = "01a040aa-0000-0000-0000-0000000000ca";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+    );
+    let send = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    // Identical calls share their metadata node, so the call shows as more statements.
+    let statements_in = |path: &std::path::Path| {
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|manifest| manifest["statements"].as_object().map(|all| all.len()))
+            .unwrap_or(0)
+    };
+    let has_call = |path: &std::path::Path| {
+        metadata_nodes(path)
+            .iter()
+            .any(|node| node["computation_type"] == "model_call")
+    };
+
+    send(call_sent_as(session, "relay-request-x"));
+    let path = await_manifests(&into, 1).remove(0);
+    for _ in 0..100 {
+        if has_call(&path) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let first = statements_in(&path);
+    send(second_call_sent_as(session, "relay-request-x"));
+    let mut now = first;
+    for _ in 0..50 {
+        now = statements_in(&path);
+        if now > first {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(now > first, "the second turn end writes the repeated call");
+    drop(mailbox);
+}
+
+#[test]
 fn two_calls_sharing_a_relay_request_id_are_each_linked_once() {
     let (theirs, _, _) = provider_manifest();
     let served = theirs.to_string();

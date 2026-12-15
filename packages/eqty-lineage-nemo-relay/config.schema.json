@@ -47,9 +47,9 @@
           },
           "api_key_env": {
             "type": "string",
-            "default": "EQTY_GATEWAY_KEY",
-            "pattern": "^(|.*\\S.*)$",
-            "description": "Environment variable holding the gateway key, read by the Relay process. EQTY_GATEWAY_KEY when left out; pass the same key to the agent (OPENAI_API_KEY=\"$EQTY_GATEWAY_KEY\" or ANTHROPIC_API_KEY=\"$EQTY_GATEWAY_KEY\"). Empty for a gateway that serves manifests without a key."
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Environment variable holding the gateway key, read by the Relay process, for example EQTY_GATEWAY_KEY. Pass the same key to the agent (OPENAI_API_KEY=\"$EQTY_GATEWAY_KEY\" or ANTHROPIC_API_KEY=\"$EQTY_GATEWAY_KEY\"). Omit for a gateway that serves manifests without a key: no key is sent then."
           },
           "models": {
             "type": "array",

@@ -128,8 +128,13 @@ pub async fn fetch_all(
                 &proxied
             };
             async move {
-                let found = fetch_one(client, base, key, &id, ended, not_found, deadline).await;
-                found.map(|found| (id, found))
+                // One deadline over the whole lookup: a record and a manifest fetch each take a
+                // request timeout, and a retry sleeps.
+                let lookup = fetch_one(client, base, key, &id, ended, not_found, deadline);
+                let found = tokio::time::timeout_at(deadline.into(), lookup)
+                    .await
+                    .ok()??;
+                Some((id, found))
             }
         });
     stream::iter(asks)
@@ -445,6 +450,40 @@ mod tests {
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             CONCURRENT_ASKS * 2
+        );
+    }
+
+    #[test]
+    fn the_budget_bounds_the_record_and_the_manifest_together() {
+        let (url, _) = gateway(|hit| {
+            std::thread::sleep(Duration::from_millis(700));
+            match hit {
+                0 => (200, r#"{"status":"ready","request_id":"p"}"#),
+                _ => (200, "{}"),
+            }
+        });
+        let provider = Provider {
+            base_url: url,
+            api_key_env: None,
+            models: Vec::new(),
+        };
+        // The first TLS client in a process loads its roots, which is not the lookup's time.
+        let _ = reqwest::Client::builder().use_rustls_tls().build();
+        let started = Instant::now();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(fetch_all(
+                &[provider],
+                vec![("call-1".into(), None, Instant::now())],
+                Duration::from_secs(1),
+                Duration::ZERO,
+            ));
+        assert!(
+            started.elapsed() < Duration::from_millis(1300),
+            "two 0.7 s requests stop at the 1 s budget: {:?}",
+            started.elapsed()
         );
     }
 

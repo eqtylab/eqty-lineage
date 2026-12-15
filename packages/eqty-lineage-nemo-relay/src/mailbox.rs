@@ -140,9 +140,8 @@ struct SessionState {
     provider_manifests: Vec<Json>,
     /// Their size as JSON, which every write copies like a blob.
     provider_bytes: usize,
-    /// Statement count and staged bytes at the last turn-end write. A turn can add only staged
-    /// content, the prompt and the answer, so the statement count alone misses it.
-    turn_written: (usize, usize),
+    /// `recorded()` at the last turn-end write.
+    turn_written: (usize, usize, usize),
     /// While set, calls still missing after a turn end are asked about again whenever the queue is
     /// idle, until this time.
     relink_until: Option<Instant>,
@@ -152,6 +151,17 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// What changes when anything is recorded. Statements alone miss a turn's staged prompt and
+    /// answer; staged bytes miss a turn that repeats earlier content, which is stored once; and a
+    /// model call is held, not stated, until a seal.
+    fn recorded(&self) -> (usize, usize, usize) {
+        (
+            self.recorder.statement_count(),
+            self.recorder.blob_bytes(),
+            self.recorder.calls_held(),
+        )
+    }
+
     /// Who is doing the work right now: the sole live subagent, or the root agent.
     ///
     /// Recorded as metadata *on the activity*, never as one of its inputs. Putting an agent in
@@ -448,7 +458,7 @@ fn run(
                     turn_agent: None,
                     provider_manifests: Vec::new(),
                     provider_bytes: 0,
-                    turn_written: (0, 0),
+                    turn_written: (0, 0, 0),
                     user_turn: None,
                     relink_until: None,
                 },
@@ -494,10 +504,7 @@ fn run(
                 state.relink_until = (!providers.is_empty()
                     && !state.recorder.provider_requests().is_empty())
                 .then(|| Instant::now() + provider::RECORD_WRITE);
-                let recorded = (
-                    state.recorder.statement_count(),
-                    state.recorder.blob_bytes(),
-                );
+                let recorded = state.recorded();
                 if linked || recorded != state.turn_written {
                     runtime.block_on(checkpoint(state, true));
                     state.turn_written = recorded;
@@ -1427,12 +1434,13 @@ fn shed_stale(
 }
 
 /// When the gateway is asked about calls not linked yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Linking {
     /// The user's turn ended. Every call still missing is asked about.
     TurnEnd,
-    /// The queue is idle after a turn end. Only calls the gateway may still be recording.
-    Idle,
+    /// The queue is idle after a turn end. Only calls the gateway may still be recording, for at
+    /// most this long.
+    Idle(Duration),
     /// The session's last chance. Waits longest, and counts the calls that stay missing.
     Export,
 }
@@ -1442,21 +1450,26 @@ const RELINK_EVERY: Duration = Duration::from_secs(1);
 const RELINK_BUDGET: Duration = Duration::from_secs(1);
 
 /// Ask again about each relinking session's recent calls, and rewrite its file if any was linked.
+///
+/// The round's budget is shared, so events never wait longer for more sessions, and split evenly,
+/// so every session is asked in every round.
 fn relink_idle(
     runtime: &tokio::runtime::Runtime,
     sessions: &mut HashMap<String, SessionState>,
     providers: &[Provider],
 ) {
+    let relinking = sessions
+        .values()
+        .filter(|state| state.relink_until.is_some())
+        .count();
+    let share = RELINK_BUDGET / u32::try_from(relinking.max(1)).unwrap_or(u32::MAX);
     for state in sessions.values_mut() {
         let Some(until) = state.relink_until else {
             continue;
         };
-        if runtime.block_on(link_providers(state, providers, Linking::Idle)) {
+        if runtime.block_on(link_providers(state, providers, Linking::Idle(share))) {
             runtime.block_on(checkpoint(state, true));
-            state.turn_written = (
-                state.recorder.statement_count(),
-                state.recorder.blob_bytes(),
-            );
+            state.turn_written = state.recorded();
         }
         let recent = state
             .recorder
@@ -1479,18 +1492,18 @@ async fn link_providers(state: &mut SessionState, providers: &[Provider], when: 
         return false;
     }
     let mut wanted = state.recorder.provider_requests();
-    if when == Linking::Idle {
+    if matches!(when, Linking::Idle(_)) {
         wanted.retain(|(_, _, ended)| ended.elapsed() < provider::RECORD_WRITE);
     }
     if wanted.is_empty() {
         return false;
     }
-    let last = when == Linking::Export;
+    let last = matches!(when, Linking::Export);
     // Before export a 404 for a call that should be recorded by now gets one ask: it recurs at
     // every turn end, and the export retries it properly.
     let (budget, not_found) = match when {
         Linking::TurnEnd => (provider::TURN_BUDGET, Duration::ZERO),
-        Linking::Idle => (RELINK_BUDGET, Duration::ZERO),
+        Linking::Idle(share) => (share, Duration::ZERO),
         Linking::Export => (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET),
     };
     let mut linked_any = false;

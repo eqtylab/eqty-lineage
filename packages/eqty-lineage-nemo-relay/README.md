@@ -132,8 +132,8 @@ ANTHROPIC_API_KEY="$EQTY_GATEWAY_KEY" \
   nemo-relay --anthropic-base-url http://localhost:4000 claude -- --model <model>
 ```
 
-Relay does not show a plugin the agent's key, so the plugin reads its own copy from
-`EQTY_GATEWAY_KEY`.
+Relay does not show a plugin the agent's key, so the plugin reads its own copy from the variable
+named by `api_key_env` (below).
 
 The OpenAI address ends in `/v1`; the Anthropic one does not. `NEMO_RELAY_OPENAI_BASE_URL` and
 `NEMO_RELAY_ANTHROPIC_BASE_URL` work in place of the flags. Codex always sends `prompt_cache_key` and
@@ -147,14 +147,15 @@ merges it into the session's manifest, and links each call to it.
 
 ```toml
 [[plugins.dynamic.config.provider_manifests]]
-base_url = "http://localhost:4000"
-models   = ["gpt-6-astra-*"]    # leave out to ask about every model
+base_url    = "http://localhost:4000"
+api_key_env = "EQTY_GATEWAY_KEY"
+models      = ["gpt-6-astra-*"]    # leave out to ask about every model
 ```
 
 | Key | Required | Meaning |
 |---|---|---|
 | `base_url` | yes | The gateway's address. `https://`, or `http://` only to `localhost`, `127.0.0.1` or `::1`, because the key is sent to it. |
-| `api_key_env` | no | The environment variable holding the gateway key. `EQTY_GATEWAY_KEY` when left out; `""` for a gateway that takes no key. |
+| `api_key_env` | no | The environment variable holding the gateway key, such as `EQTY_GATEWAY_KEY`. Leave it out for a gateway that takes no key: no key is sent then. |
 | `models` | no | Model names to ask this gateway about, as glob patterns, matched against the model the agent asked for. |
 
 List only models that go through this gateway; the plugin sees a call's model name, not where it
@@ -171,7 +172,7 @@ Each manifest has a coverage node that counts what happened to the calls that ma
 |---|---|
 | `ProviderManifestMerged` | Fetched, merged and linked. |
 | `ProviderManifestMissing` | The gateway had no manifest for the call, could not be reached, or did not answer in time. |
-| `ProviderKeyUnset` | `EQTY_GATEWAY_KEY` (or the variable in `api_key_env`) was not set where Relay runs, so nothing was sent. Relay also prints a `provider_manifests.key_unset` warning when it loads the plugin. |
+| `ProviderKeyUnset` | The variable named in `api_key_env` was not set where Relay runs, so nothing was sent. Relay also prints a `provider_manifests.key_unset` warning when it loads the plugin. |
 
 None of the three means no call matched a block.
 
