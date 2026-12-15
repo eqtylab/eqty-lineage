@@ -213,6 +213,10 @@ per call, signed by the plugin and marked `matchedBy: x-nemo-relay-request-id`:
 - one from the session's prompts to the gateway's `Client Request`,
 - one from the gateway's `Delivered Response` (or `Response Body`) to the session's completions.
 
+The gateway marks a record ready only after its own work on the response, which can take longer than a
+turn end waits. So after a turn end, while no events are queued, calls that ended less than 10 s ago
+are asked about again once a second, each round holding the queue for at most 1 s.
+
 Every call still missing is asked about at each turn end, newest first, for at most 3 s in all,
 and at export, for at most 10 s. At a turn end a call that should be recorded by now gets one ask,
 so calls the gateway never saw cannot use up the 3 s. Only a call still missing at export is

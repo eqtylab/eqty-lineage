@@ -19,10 +19,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use integrity::cid::blake3::blake3_cid_raw_binary;
 use nemo_relay_plugin::{AnnotatedLlmRequest, AnnotatedLlmResponse};
@@ -143,6 +143,9 @@ struct SessionState {
     /// Statement count and staged bytes at the last turn-end write. A turn can add only staged
     /// content, the prompt and the answer, so the statement count alone misses it.
     turn_written: (usize, usize),
+    /// While set, calls still missing after a turn end are asked about again whenever the queue is
+    /// idle, until this time.
+    relink_until: Option<Instant>,
     /// The turn the last user prompt opened. Only its end means the agent waits for its user: a
     /// spawned agent's turn opens inside it, and its end may never arrive here.
     user_turn: Option<String>,
@@ -403,7 +406,23 @@ fn run(
     let mut sessions: HashMap<String, SessionState> = HashMap::new();
     let mut shed_candidates: HashSet<String> = HashSet::new();
 
-    while let Ok(message) = receiver.recv() {
+    loop {
+        // Waiting with a timeout only while some session has a call the gateway may still record.
+        let relinking = sessions.values().any(|state| state.relink_until.is_some());
+        let message = match relinking {
+            false => match receiver.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            true => match receiver.recv_timeout(RELINK_EVERY) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => {
+                    relink_idle(&runtime, &mut sessions, &providers);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         let Message::Observed {
             session_id,
             at,
@@ -431,6 +450,7 @@ fn run(
                     provider_bytes: 0,
                     turn_written: (0, 0),
                     user_turn: None,
+                    relink_until: None,
                 },
             );
             shed_stale(&dropped, &mut shed_candidates, |session_id| {
@@ -468,7 +488,12 @@ fn run(
             // Events queue behind the gateway wait and the re-signing, so only the user's turn end
             // pays for them.
             if !finished && user_turn_ended {
-                let linked = runtime.block_on(link_providers(state, &providers, false));
+                let linked = runtime.block_on(link_providers(state, &providers, Linking::TurnEnd));
+                // The gateway writes its record after its own work on the response, which can
+                // outlast the turn-end wait.
+                state.relink_until = (!providers.is_empty()
+                    && !state.recorder.provider_requests().is_empty())
+                .then(|| Instant::now() + provider::RECORD_WRITE);
                 let recorded = (
                     state.recorder.statement_count(),
                     state.recorder.blob_bytes(),
@@ -1401,26 +1426,72 @@ fn shed_stale(
     }
 }
 
-/// Fetch the provider manifests of calls not linked yet, and link them.
+/// When the gateway is asked about calls not linked yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linking {
+    /// The user's turn ended. Every call still missing is asked about.
+    TurnEnd,
+    /// The queue is idle after a turn end. Only calls the gateway may still be recording.
+    Idle,
+    /// The session's last chance. Waits longest, and counts the calls that stay missing.
+    Export,
+}
+
+/// How often the idle queue asks again, and how long each round may hold it.
+const RELINK_EVERY: Duration = Duration::from_secs(1);
+const RELINK_BUDGET: Duration = Duration::from_secs(1);
+
+/// Ask again about each relinking session's recent calls, and rewrite its file if any was linked.
+fn relink_idle(
+    runtime: &tokio::runtime::Runtime,
+    sessions: &mut HashMap<String, SessionState>,
+    providers: &[Provider],
+) {
+    for state in sessions.values_mut() {
+        let Some(until) = state.relink_until else {
+            continue;
+        };
+        if runtime.block_on(link_providers(state, providers, Linking::Idle)) {
+            runtime.block_on(checkpoint(state, true));
+            state.turn_written = (
+                state.recorder.statement_count(),
+                state.recorder.blob_bytes(),
+            );
+        }
+        let recent = state
+            .recorder
+            .provider_requests()
+            .iter()
+            .any(|(_, _, ended)| ended.elapsed() < provider::RECORD_WRITE);
+        if !recent || Instant::now() >= until {
+            state.relink_until = None;
+        }
+    }
+}
+
+/// Fetch the provider manifests of calls not linked yet, and link them. Returns whether any call
+/// was linked.
 ///
-/// At a turn end and at export, not as each call ends: the gateway writes its record after the
-/// response, and a turn end is when nothing waits on this thread. Every call still missing is asked
-/// about each time; `last` allows the longer waits, and counts the ones that stay missing. Returns
-/// whether any call was linked.
-async fn link_providers(state: &mut SessionState, providers: &[Provider], last: bool) -> bool {
+/// Not as each call ends: the gateway writes its record after the response, and the end of a turn
+/// is when nothing waits on this thread.
+async fn link_providers(state: &mut SessionState, providers: &[Provider], when: Linking) -> bool {
     if providers.is_empty() {
         return false;
     }
-    let wanted = state.recorder.provider_requests();
+    let mut wanted = state.recorder.provider_requests();
+    if when == Linking::Idle {
+        wanted.retain(|(_, _, ended)| ended.elapsed() < provider::RECORD_WRITE);
+    }
     if wanted.is_empty() {
         return false;
     }
-    // At a turn end a 404 for a call that should be recorded by now gets one ask: it recurs at
+    let last = when == Linking::Export;
+    // Before export a 404 for a call that should be recorded by now gets one ask: it recurs at
     // every turn end, and the export retries it properly.
-    let (budget, not_found) = if last {
-        (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET)
-    } else {
-        (provider::TURN_BUDGET, Duration::ZERO)
+    let (budget, not_found) = match when {
+        Linking::TurnEnd => (provider::TURN_BUDGET, Duration::ZERO),
+        Linking::Idle => (RELINK_BUDGET, Duration::ZERO),
+        Linking::Export => (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET),
     };
     let mut linked_any = false;
     let mut fetched = provider::fetch_all(providers, wanted.clone(), budget, not_found).await;
@@ -1492,7 +1563,7 @@ fn export(
     };
     let checkpoint = state.path.clone();
 
-    runtime.block_on(link_providers(&mut state, providers, true));
+    runtime.block_on(link_providers(&mut state, providers, Linking::Export));
     let mut provider_manifests = std::mem::take(&mut state.provider_manifests);
 
     // Read after finishing, which can still fall back and so drop the registration.

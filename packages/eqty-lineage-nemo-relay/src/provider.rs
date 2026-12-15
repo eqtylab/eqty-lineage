@@ -30,7 +30,7 @@ pub const TURN_BUDGET: Duration = Duration::from_secs(3);
 pub const NOT_FOUND_BUDGET: Duration = Duration::from_secs(3);
 /// How long after a call ends the gateway may still be writing its record. A 404 for a call that
 /// ended more recently than this is retried until this has passed.
-const RECORD_WRITE: Duration = Duration::from_secs(10);
+pub const RECORD_WRITE: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Calls asked about at once. Enough to fit a long session in the budget without flooding the
 /// gateway.

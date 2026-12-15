@@ -110,7 +110,8 @@ nemo-relay claude
 
 Everything after `--` goes to the agent, for example `nemo-relay claude -- -p "<prompt>"`. When the
 session ends, its manifest is in `manifest_dir`. The file is also brought up to date at the end of
-every turn, with the gateway manifests that are ready by then; the rest follow at a later turn end. Codex has no session-end event, so its final manifest, the
+every turn, with the gateway manifests that are ready by then. A gateway manifest that is not ready yet is
+asked for again while the agent waits, for up to 10 s, and otherwise follows at a later turn end. Codex has no session-end event, so its final manifest, the
 one with the coverage node, is written when Relay shuts down.
 
 ### Through a model gateway

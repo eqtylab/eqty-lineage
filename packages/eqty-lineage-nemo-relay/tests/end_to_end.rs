@@ -3992,17 +3992,17 @@ fn second_call_sent_as(session: &str, relay_request_id: &str) -> Vec<Event> {
 }
 
 #[test]
-fn a_call_missed_at_its_turn_end_is_linked_at_the_next_and_the_wait_is_short() {
+fn a_call_recorded_after_the_retries_stop_is_linked_at_the_next_turn_end() {
     let (theirs, _, _) = provider_manifest();
     let served = theirs.to_string();
-    // The first call's record appears 5 s in, after its turn end has stopped waiting.
+    // The first call's record appears 12 s in, after the retries that follow its turn end.
     let started = std::time::Instant::now();
     let asked_late = Arc::new(Mutex::new(Vec::new()));
     let asks = Arc::clone(&asked_late);
     let (base_url, _seen) = gateway(move |path, _| match path {
         "/integrity/logs/by-client-request-id/relay-request-a" => {
             asks.lock().unwrap().push(started.elapsed());
-            if started.elapsed() < std::time::Duration::from_secs(5) {
+            if started.elapsed() < std::time::Duration::from_secs(12) {
                 (404, "{}".into())
             } else {
                 (
@@ -4054,7 +4054,7 @@ fn a_call_missed_at_its_turn_end_is_linked_at_the_next_and_the_wait_is_short() {
     };
 
     send(with_turn_end(call_sent_as(session, "relay-request-a")));
-    std::thread::sleep(std::time::Duration::from_secs(6));
+    std::thread::sleep(std::time::Duration::from_secs(14));
     send(with_turn_end(second_call_sent_as(
         session,
         "relay-request-b",
@@ -4084,12 +4084,14 @@ fn a_call_missed_at_its_turn_end_is_linked_at_the_next_and_the_wait_is_short() {
         ],
         "the call its turn end missed is linked at the next turn end, before the session ends"
     );
-    // The first turn end asks within 3 s of its first ask; the second starts at 6 s.
+    // Asking stops 10 s after the call ended, when the gateway should have recorded it; the second
+    // turn starts at 14 s.
     let asks = asked_late.lock().unwrap().clone();
-    let quiet = asks[0] + std::time::Duration::from_millis(3500)..std::time::Duration::from_secs(6);
+    let quiet =
+        asks[0] + std::time::Duration::from_millis(11_500)..std::time::Duration::from_secs(14);
     assert!(
         !asks.iter().any(|at| quiet.contains(at)),
-        "a turn end stops asking after its short budget: {asks:?}"
+        "the retries after a turn end stop: {asks:?}"
     );
     drop(mailbox);
 }
@@ -4178,6 +4180,69 @@ fn only_the_end_of_the_users_turn_links_the_gateway_whether_or_not_a_delegated_e
         );
         drop(mailbox);
     }
+}
+
+#[test]
+fn a_record_ready_after_the_turn_end_wait_is_linked_while_the_agent_waits() {
+    // The gateway finishes its own work on the response 5 s after it is first asked, after the
+    // turn end has stopped asking, and no further turn comes.
+    let (theirs, asked, _) = provider_manifest();
+    let served = theirs.to_string();
+    let first_ask = std::sync::OnceLock::new();
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-w" => {
+            let first_ask = first_ask.get_or_init(std::time::Instant::now);
+            if first_ask.elapsed() < std::time::Duration::from_secs(5) {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    r#"{"status":"ready","request_id":"provider-w"}"#.into(),
+                )
+            }
+        }
+        "/integrity/manifest/provider-w" => (200, served.clone()),
+        _ => (500, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000c9";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let mut events = call_sent_as(session, "relay-request-w");
+    let turn = events[0].uuid().to_string();
+    let root = events[0].parent_uuid().expect("a parent").to_string();
+    events.push(turn_scope(session, &turn, &root, "end"));
+    for event in events {
+        let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+            continue;
+        };
+        if let Some(lineage) = classify(&event) {
+            mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+        }
+    }
+
+    let path = await_manifests(&into, 1).remove(0);
+    let mut linked = false;
+    for _ in 0..150 {
+        linked = fs::read_to_string(&path).is_ok_and(|json| json.contains(&asked));
+        if linked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(linked, "the call is linked before the session ends");
+    drop(mailbox);
 }
 
 #[test]
