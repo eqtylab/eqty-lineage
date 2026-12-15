@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use integrity::cid::blake3::blake3_cid_raw_binary;
 use nemo_relay_plugin::{AnnotatedLlmRequest, AnnotatedLlmResponse};
@@ -139,6 +140,13 @@ struct SessionState {
     provider_manifests: Vec<Json>,
     /// Their size as JSON, which every write copies like a blob.
     provider_bytes: usize,
+    /// Statement count and staged bytes at the last turn-end write. A turn can add only staged
+    /// content, the prompt and the answer, so the statement count alone misses it.
+    turn_written: (usize, usize),
+    /// Turns opened and not yet ended. A spawned agent's turn opens inside its parent's, and only
+    /// the outermost end means the agent is waiting for its user. A user's prompt resets it to one,
+    /// so a turn that never reported its end cannot hold it up.
+    open_turns: usize,
 }
 
 impl SessionState {
@@ -422,6 +430,8 @@ fn run(
                     turn_agent: None,
                     provider_manifests: Vec::new(),
                     provider_bytes: 0,
+                    turn_written: (0, 0),
+                    open_turns: 0,
                 },
             );
             shed_stale(&dropped, &mut shed_candidates, |session_id| {
@@ -439,12 +449,26 @@ fn run(
             let Some(state) = sessions.get_mut(&session_id) else {
                 continue;
             };
+            match &*event {
+                LineageEvent::PromptSubmitted { agent_id: None, .. } => state.open_turns = 1,
+                LineageEvent::PromptSubmitted { .. } => state.open_turns += 1,
+                LineageEvent::TurnEnded => state.open_turns = state.open_turns.saturating_sub(1),
+                _ => {}
+            }
             let finished = runtime.block_on(apply(state, *event, &at));
-            if !finished && turn_ended {
-                // Events queue behind the gateway wait; after a turn there are usually none.
-                runtime.block_on(link_providers(state, &providers, false));
-                runtime.block_on(checkpoint(state, true));
-            } else if !finished && boundary {
+            // Events queue behind the gateway wait and the re-signing, so only the outermost turn
+            // end pays for them.
+            if !finished && turn_ended && state.open_turns == 0 {
+                let linked = runtime.block_on(link_providers(state, &providers, false));
+                let recorded = (
+                    state.recorder.statement_count(),
+                    state.recorder.blob_bytes(),
+                );
+                if linked || recorded != state.turn_written {
+                    runtime.block_on(checkpoint(state, true));
+                    state.turn_written = recorded;
+                }
+            } else if !finished && (boundary || turn_ended) {
                 runtime.block_on(checkpoint(state, false));
             }
             finished
@@ -1371,21 +1395,25 @@ fn shed_stale(
 ///
 /// At a turn end and at export, not as each call ends: the gateway writes its record after the
 /// response, and a turn end is when nothing waits on this thread. Every call still missing is asked
-/// about each time; `last` allows the longer wait, and counts the ones that stay missing.
-async fn link_providers(state: &mut SessionState, providers: &[Provider], last: bool) {
+/// about each time; `last` allows the longer waits, and counts the ones that stay missing. Returns
+/// whether any call was linked.
+async fn link_providers(state: &mut SessionState, providers: &[Provider], last: bool) -> bool {
     if providers.is_empty() {
-        return;
+        return false;
     }
     let wanted = state.recorder.provider_requests();
     if wanted.is_empty() {
-        return;
+        return false;
     }
-    let budget = if last {
-        provider::SESSION_BUDGET
+    // At a turn end a 404 for a call that should be recorded by now gets one ask: it recurs at
+    // every turn end, and the export retries it properly.
+    let (budget, not_found) = if last {
+        (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET)
     } else {
-        provider::TURN_BUDGET
+        (provider::TURN_BUDGET, Duration::ZERO)
     };
-    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget).await;
+    let mut linked_any = false;
+    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget, not_found).await;
     for (relay_request_id, model, _) in wanted {
         let Some(found) = fetched.remove(&relay_request_id) else {
             if last
@@ -1409,8 +1437,10 @@ async fn link_providers(state: &mut SessionState, providers: &[Provider], last: 
             state.provider_bytes +=
                 serde_json::to_vec(&found.manifest).map_or(0, |json| json.len());
             state.provider_manifests.push(found.manifest);
+            linked_any = true;
         }
     }
+    linked_any
 }
 
 fn export(

@@ -110,7 +110,8 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
 
     let (config, codes) = parse(json!({ "provider_manifests": [{
         "base_url": "http://localhost:4000",
-        "api_key_env": "OPENAI_API_KEY",
+        // Set wherever tests run, so the entry draws no unset-key warning.
+        "api_key_env": "PATH",
         "models": ["gpt-*"],
     }] }));
     assert!(codes.is_empty(), "a complete entry is valid: {codes:?}");
@@ -138,6 +139,8 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         json!([{ "base_url": "http://gateway.internal:4000" }]),
         json!([{ "base_url": "http://" }]),
         json!([{ "base_url": "https://h", "api_key_env": 1 }]),
+        // Blank is a broken template, not a request for no key.
+        json!([{ "base_url": "https://h", "api_key_env": " " }]),
         json!([{ "base_url": "https://h", "models": "gpt-*" }]),
         // A misspelt filter must not widen to every model.
         json!([{ "base_url": "https://h", "model": ["gpt-*"] }]),
@@ -153,7 +156,23 @@ fn provider_manifests_are_off_by_default_and_refused_whole_when_malformed() {
         "http://[::1]:4000",
         "https://gateway.internal",
     ] {
-        let (_, codes) = parse(json!({ "provider_manifests": [{ "base_url": local }] }));
+        let (_, codes) = parse(json!({ "provider_manifests": [
+            { "base_url": local, "api_key_env": "" },
+        ] }));
         assert!(codes.is_empty(), "{local}: {codes:?}");
     }
+}
+
+#[test]
+fn a_gateway_key_variable_that_is_unset_is_warned_about_but_kept() {
+    let (config, codes) = parse(json!({ "provider_manifests": [{
+        "base_url": "https://h",
+        "api_key_env": "EQTY_LINEAGE_TEST_VARIABLE_NEVER_SET",
+    }] }));
+    assert_eq!(codes, ["provider_manifests.key_unset"]);
+    assert_eq!(
+        config.provider_manifests.len(),
+        1,
+        "it may be set by the time a session runs"
+    );
 }

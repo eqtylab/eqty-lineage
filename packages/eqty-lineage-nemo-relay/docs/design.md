@@ -131,7 +131,9 @@ the session has so far: the conversation sealed as it stands, the gateway manife
 calls, and the links to them. The sealed collections are signed and then taken back, because the
 next turn's collections have more members. There is no coverage node until the session ends, which
 is how a reader tells the file may still grow. Ordinary checkpoints between turn ends write the
-same kind of file, spaced out by how much a rewrite costs.
+same kind of file, spaced out by how much a rewrite costs. A turn end that recorded nothing new
+skips the rewrite, and so does the end of a spawned agent's turn inside its parent's: only the
+outermost turn end waits on the gateway.
 
 The queue is bounded on purpose. Unbounded would turn a slow recorder into unbounded memory inside
 the agent's process; blocking would stall the agent, which a collector must never do. Overflow is
@@ -211,8 +213,10 @@ per call, signed by the plugin and marked `matchedBy: x-nemo-relay-request-id`:
 - one from the session's prompts to the gateway's `Client Request`,
 - one from the gateway's `Delivered Response` (or `Response Body`) to the session's completions.
 
-Every call still missing is asked about at each turn end, for at most 3 s in all, and at export, for
-at most 10 s. Only a call still missing at export is counted as `ProviderManifestMissing`.
+Every call still missing is asked about at each turn end, newest first, for at most 3 s in all,
+and at export, for at most 10 s. At a turn end a call that should be recorded by now gets one ask,
+so calls the gateway never saw cannot use up the 3 s. Only a call still missing at export is
+counted as `ProviderManifestMissing`.
 
 The gateway's statements are merged exactly as the gateway served them. They are not decoded and
 re-encoded, so each one still hashes to the id its credential signed. Its anchors are kept too.

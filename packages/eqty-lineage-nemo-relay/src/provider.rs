@@ -25,8 +25,9 @@ pub const SESSION_BUDGET: Duration = Duration::from_secs(10);
 /// The same, at a turn end. Shorter because it recurs: a call the gateway never records costs it at
 /// every turn end. A call missed here is asked about again at the next one.
 pub const TURN_BUDGET: Duration = Duration::from_secs(3);
-/// How long a 404 is retried, at least. A call the gateway never saw answers 404 for good.
-const NOT_FOUND_BUDGET: Duration = Duration::from_secs(3);
+/// How long a 404 is retried at export, at least. A call the gateway never saw answers 404 for
+/// good.
+pub const NOT_FOUND_BUDGET: Duration = Duration::from_secs(3);
 /// How long after a call ends the gateway may still be writing its record. A 404 for a call that
 /// ended more recently than this is retried until this has passed.
 const RECORD_WRITE: Duration = Duration::from_secs(10);
@@ -86,12 +87,16 @@ fn is_safe_id(id: &str) -> bool {
 /// Fetch the provider manifest for each `(relay request id, model, ended)` call, keyed by relay
 /// request id. A call with no manifest is left out of the result.
 ///
-/// Only the first provider whose `models` match a call is asked about it.
+/// Only the first provider whose `models` match a call is asked about it. `not_found` is how long
+/// a 404 is retried for a call whose record should be written by now.
 pub async fn fetch_all(
     providers: &[Provider],
-    calls: Vec<(String, Option<String>, Instant)>,
+    mut calls: Vec<(String, Option<String>, Instant)>,
     budget: Duration,
+    not_found: Duration,
 ) -> HashMap<String, Fetched> {
+    // Newest first: calls the gateway never recorded must not hold every slot for the budget.
+    calls.sort_by_key(|&(_, _, ended)| std::cmp::Reverse(ended));
     let keys: Vec<_> = providers.iter().map(Provider::key).collect();
     // The key must not follow a redirect off the configured origin or down to plain http.
     // rustls named explicitly: the notary signer pulls in native TLS too, and reqwest would
@@ -123,7 +128,7 @@ pub async fn fetch_all(
                 &proxied
             };
             async move {
-                let found = fetch_one(client, base, key, &id, ended, deadline).await;
+                let found = fetch_one(client, base, key, &id, ended, not_found, deadline).await;
                 found.map(|found| (id, found))
             }
         });
@@ -141,11 +146,12 @@ async fn fetch_one(
     key: Option<&str>,
     id: &str,
     ended: Instant,
+    not_found: Duration,
     deadline: Instant,
 ) -> Option<Fetched> {
     // A 404 also means "a call this gateway never saw", so it gets less time than "fetching",
     // unless the call ended so recently that its record may not be written yet.
-    let not_found_deadline = (Instant::now() + NOT_FOUND_BUDGET)
+    let not_found_deadline = (Instant::now() + not_found)
         .max(ended + RECORD_WRITE)
         .min(deadline);
     loop {
@@ -380,6 +386,14 @@ mod tests {
     }
 
     fn fetch_ended(url: String, ended: Instant) -> HashMap<String, Fetched> {
+        fetch_at(url, vec![("call-1".into(), None, ended)], NOT_FOUND_BUDGET)
+    }
+
+    fn fetch_at(
+        url: String,
+        calls: Vec<(String, Option<String>, Instant)>,
+        not_found: Duration,
+    ) -> HashMap<String, Fetched> {
         let provider = Provider {
             base_url: url,
             api_key_env: None,
@@ -389,11 +403,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime")
-            .block_on(fetch_all(
-                &[provider],
-                vec![("call-1".into(), None, ended)],
-                SESSION_BUDGET,
-            ))
+            .block_on(fetch_all(&[provider], calls, SESSION_BUDGET, not_found))
     }
 
     #[test]
@@ -416,6 +426,25 @@ mod tests {
         assert!(
             hits.load(std::sync::atomic::Ordering::SeqCst) > 1,
             "a 404 is retried"
+        );
+    }
+
+    #[test]
+    fn at_a_turn_end_old_calls_the_gateway_never_saw_are_asked_once_and_hold_no_slot() {
+        let (url, hits) = gateway(|_| (404, "{}"));
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        let calls = (0..CONCURRENT_ASKS * 2)
+            .map(|n| (format!("call-{n}"), None, long_ago))
+            .collect();
+        let started = Instant::now();
+        assert!(fetch_at(url, calls, Duration::ZERO).is_empty());
+        assert!(
+            started.elapsed() < NOT_FOUND_BUDGET,
+            "no call waited out the 404 budget"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            CONCURRENT_ASKS * 2
         );
     }
 

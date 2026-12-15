@@ -92,9 +92,12 @@ verifier can check the hardware behind the key.
   seconds for it. If the notary cannot be reached, gives an error, or takes more than 5 seconds to
   sign, the plugin prints a warning and signs with a software key until Relay restarts. Nothing is
   left unsigned: the statement being signed is signed again with the software key. The manifest's
-  coverage shows `NotaryUnavailable`, and `SigningFailed` counts the notary's failed signatures.
+  coverage shows `NotaryUnavailable`, and `SigningFailed` counts the notary's failed signatures on
+  statements the manifest keeps. A failure while a turn end re-signs the session switches to the
+  software key all the same, but is not counted.
 - Every statement is a request to the notary, so a remote notary slows recording down. The file
-  is rewritten at every turn end, and each rewrite signs every model call of the session again.
+  is rewritten at every turn end that recorded something, and each rewrite signs every model call
+  of the session again.
 
 On Linux the plugin needs OpenSSL 3 (`libssl.so.3`) installed, whether or not a notary is used.
 
@@ -167,7 +170,7 @@ Each manifest has a coverage node that counts what happened to the calls that ma
 |---|---|
 | `ProviderManifestMerged` | Fetched, merged and linked. |
 | `ProviderManifestMissing` | The gateway had no manifest for the call, could not be reached, or did not answer in time. |
-| `ProviderKeyUnset` | `EQTY_GATEWAY_KEY` (or the variable in `api_key_env`) was not set where Relay runs, so nothing was sent. |
+| `ProviderKeyUnset` | `EQTY_GATEWAY_KEY` (or the variable in `api_key_env`) was not set where Relay runs, so nothing was sent. Relay also prints a `provider_manifests.key_unset` warning when it loads the plugin. |
 
 None of the three means no call matched a block.
 

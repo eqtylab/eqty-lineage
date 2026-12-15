@@ -129,7 +129,23 @@ impl Config {
                 .as_array()
                 .map(|entries| entries.iter().map(provider).collect::<Option<Vec<_>>>())
             {
-                Some(Some(providers)) => config.provider_manifests = providers,
+                Some(Some(providers)) => {
+                    // A warning, since the variable may be set by the time a session runs. Without
+                    // it the only sign is ProviderKeyUnset in each manifest's coverage.
+                    for provider in providers.iter().filter(|provider| provider.key().is_err()) {
+                        diagnostics.push(warning(
+                            "provider_manifests.key_unset",
+                            "provider_manifests",
+                            &format!(
+                                "{} is not set, so {} is not asked for manifests; set it, or set \
+                                 api_key_env = \"\" for a gateway that takes no key",
+                                provider.api_key_env.as_deref().unwrap_or_default(),
+                                provider.base_url,
+                            ),
+                        ));
+                    }
+                    config.provider_manifests = providers;
+                }
                 _ => diagnostics.push(error(
                     "provider_manifests.invalid",
                     "provider_manifests",
@@ -165,9 +181,14 @@ fn provider(entry: &Json) -> Option<Provider> {
     if !is_safe_base_url(base_url) {
         return None;
     }
-    // Empty says the gateway takes no key.
+    // Exactly empty says the gateway takes no key. Blank is refused: it is what an unexpanded
+    // template leaves, and would send requests without the key.
     let api_key_env = match entry.get("api_key_env") {
-        Some(name) => Some(name.as_str()?.trim()).filter(|name| !name.is_empty()),
+        Some(name) => match name.as_str()? {
+            "" => None,
+            name if name.trim().is_empty() => return None,
+            name => Some(name.trim()),
+        },
         None => Some(GATEWAY_KEY),
     };
     let models = match entry.get("models") {

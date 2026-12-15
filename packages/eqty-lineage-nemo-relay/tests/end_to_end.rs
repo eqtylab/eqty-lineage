@@ -4095,6 +4095,60 @@ fn a_call_missed_at_its_turn_end_is_linked_at_the_next_and_the_wait_is_short() {
 }
 
 #[test]
+fn two_calls_sharing_a_relay_request_id_are_each_linked_once() {
+    let (theirs, _, _) = provider_manifest();
+    let served = theirs.to_string();
+    let (base_url, _seen) = gateway(move |path, _| match path {
+        "/integrity/logs/by-client-request-id/relay-request-r" => (
+            200,
+            r#"{"status":"ready","request_id":"provider-r"}"#.into(),
+        ),
+        "/integrity/manifest/provider-r" => (200, served.clone()),
+        _ => (500, "{}".into()),
+    });
+    let session = "01a040aa-0000-0000-0000-0000000000c6";
+    let into = TempDir::new().expect("a temp dir");
+    let router = Arc::new(Mutex::new(SessionRouter::new()));
+    let mailbox = Mailbox::start_with_providers(
+        into.path().to_path_buf(),
+        policy(),
+        signer_factory(),
+        forget_with(&router),
+        ignore_marks(),
+        vec![Provider {
+            base_url,
+            api_key_env: None,
+            models: Vec::new(),
+        }],
+    );
+    let send = |mut events: Vec<Event>| {
+        let turn = events[0].uuid().to_string();
+        let root = events[0].parent_uuid().expect("a parent").to_string();
+        events.push(turn_scope(session, &turn, &root, "end"));
+        for event in events {
+            let Some(session_id) = router.lock().expect("the router lock").attribute(&event) else {
+                continue;
+            };
+            if let Some(lineage) = classify(&event) {
+                mailbox.send(&session_id, event.timestamp().to_rfc3339(), lineage);
+            }
+        }
+    };
+    send(call_sent_as(session, "relay-request-r"));
+    send(second_call_sent_as(session, "relay-request-r"));
+    drop(mailbox);
+
+    let path = await_manifests(&into, 1).remove(0);
+    let finished: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).expect("valid JSON");
+    assert!(
+        coverage_of(&finished).contains("\"ProviderManifestMerged\":2"),
+        "the second call is linked, and the first is not linked again: {}",
+        coverage_of(&finished)
+    );
+}
+
+#[test]
 fn a_signature_that_fails_in_a_discarded_seal_is_not_counted() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

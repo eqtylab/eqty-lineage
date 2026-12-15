@@ -759,10 +759,13 @@ impl Recorder {
         let response = response
             .map(|bytes| self.lineage.stage_content(bytes))
             .transpose()?;
+        // Unlinked only: a retry can reuse the relay request id, and each call gets its own link.
         let Some(call) = self.calls.iter_mut().find(|call| {
-            call.provider_request
-                .as_ref()
-                .is_some_and(|(id, _, _)| id == relay_request_id)
+            call.provider.is_none()
+                && call
+                    .provider_request
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| id == relay_request_id)
         }) else {
             return Ok(());
         };
