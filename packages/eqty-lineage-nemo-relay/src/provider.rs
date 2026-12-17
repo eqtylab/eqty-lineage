@@ -425,6 +425,8 @@ mod tests {
     fn a_404_for_a_call_that_ended_long_ago_is_given_up_early() {
         let (url, hits) = gateway(|_| (404, "{}"));
         let long_ago = Instant::now() - Duration::from_secs(60);
+        // The first TLS client in a process loads its roots, which is not the lookup's time.
+        let _ = reqwest::Client::builder().use_rustls_tls().build();
         let started = Instant::now();
         assert!(fetch_ended(url, long_ago).is_empty());
         assert!(started.elapsed() < Duration::from_secs(5));
