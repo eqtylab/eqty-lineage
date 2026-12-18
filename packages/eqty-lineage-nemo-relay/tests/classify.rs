@@ -235,6 +235,21 @@ fn a_subagent_scope_is_a_subagent() {
     ));
 }
 
+#[test]
+fn a_codex_task_scope_is_the_root_agents_work() {
+    let root = "01a040aa-0000-0000-0000-0000000000f0";
+    let task = "01a040aa-0000-0000-0000-0000000000f2";
+    for phase in ["start", "end"] {
+        let mut raw = serde_json::to_value(agent_scope(task, root, phase, "codex-task")).unwrap();
+        raw["metadata"]["nemo_relay_scope_role"] = serde_json::json!("task");
+        let event: Event = serde_json::from_value(raw).expect("a task scope");
+        assert!(
+            classify(&event).is_none(),
+            "{phase}: neither a subagent nor the session's end"
+        );
+    }
+}
+
 /// An `agent`-category scope end, with a chosen parent.
 fn agent_scope_end(uuid: &str, parent: &str) -> Event {
     serde_json::from_value(serde_json::json!({

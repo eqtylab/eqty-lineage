@@ -142,6 +142,10 @@ struct SessionState {
     provider_bytes: usize,
     /// `recorded()` at the last turn-end write.
     turn_written: (usize, usize, usize),
+    /// Events dropped for this session as of the last count.
+    lost: u64,
+    /// What the file on disk holds, as of the last write that landed.
+    on_disk: Option<OnDisk>,
     /// While set, calls still missing after a turn end are asked about again whenever the queue is
     /// idle, until this time.
     relink_until: Option<Instant>,
@@ -153,7 +157,21 @@ struct SessionState {
     delegated_turns: HashSet<String>,
 }
 
+/// A write that landed: what it held, and the mark that announces it.
+struct OnDisk {
+    held: Held,
+    cid: String,
+    statements: usize,
+}
+
+/// Everything a write reflects. Equal means a new write would say nothing new.
+type Held = ((usize, usize, usize), usize, u64);
+
 impl SessionState {
+    fn held(&self) -> Held {
+        (self.recorded(), self.provider_manifests.len(), self.lost)
+    }
+
     /// What changes when anything is recorded. Statements alone miss a turn's staged prompt and
     /// answer; staged bytes miss a turn that repeats earlier content, which is stored once; and a
     /// model call is held, not stated, until a seal.
@@ -462,6 +480,8 @@ fn run(
                     provider_manifests: Vec::new(),
                     provider_bytes: 0,
                     turn_written: (0, 0, 0),
+                    lost: 0,
+                    on_disk: None,
                     user_turn: None,
                     delegated_turns: HashSet::new(),
                     relink_until: None,
@@ -481,6 +501,9 @@ fn run(
             let Some(state) = sessions.get_mut(&session_id) else {
                 continue;
             };
+            // Kept current so every checkpoint's coverage counts the losses so far.
+            state.lost = lost_so_far(&dropped, &session_id);
+            state.recorder.note_events_dropped(state.lost);
             let mut turn_ended = false;
             let mut user_turn_ended = false;
             match &*event {
@@ -515,11 +538,11 @@ fn run(
                 .then(|| Instant::now() + provider::RECORD_WRITE);
                 let recorded = state.recorded();
                 if linked || recorded != state.turn_written {
-                    runtime.block_on(checkpoint(state, true));
+                    runtime.block_on(checkpoint(state, true, &providers));
                     state.turn_written = recorded;
                 }
             } else if !finished && (boundary || turn_ended) {
-                runtime.block_on(checkpoint(state, false));
+                runtime.block_on(checkpoint(state, false, &providers));
             }
             finished
         };
@@ -538,18 +561,69 @@ fn run(
     }
 
     // The channel closed. Everything still open is a session whose agent never told us it ended --
-    // which on Codex is every session.
-    for (session_id, state) in sessions {
-        export(
-            &runtime,
-            &session_id,
-            state,
-            &dropped,
-            &on_manifest,
-            &providers,
-        );
+    // which on Codex is every session. Relay 1.0 gives the whole shutdown a few seconds, so a session
+    // whose file already holds everything is not written again, and the smallest go first.
+    let mut open: Vec<_> = sessions.into_iter().collect();
+    open.sort_by_key(|(_, state)| state.recorder.blob_bytes() + state.provider_bytes);
+    for (session_id, mut state) in open {
+        state.lost = lost_so_far(&dropped, &session_id);
+        match state.on_disk.take() {
+            Some(on_disk) if on_disk.held == state.held() => {
+                settle(&session_id, state, on_disk, &dropped, &on_manifest);
+            }
+            _ => export(
+                &runtime,
+                &session_id,
+                state,
+                &dropped,
+                &on_manifest,
+                &providers,
+            ),
+        }
         on_finished(&session_id);
     }
+}
+
+fn lost_so_far(dropped: &Mutex<HashMap<String, u64>>, session_id: &str) -> u64 {
+    dropped
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Finish a session whose last write already holds everything it recorded: give a fragment its
+/// name, and announce the file. Calls still unlinked are not counted as missing; the coverage
+/// node's `ModelCall` and `ProviderManifestMerged` still show the gap.
+fn settle(
+    session_id: &str,
+    state: SessionState,
+    on_disk: OnDisk,
+    dropped: &Mutex<HashMap<String, u64>>,
+    on_manifest: &ManifestAnnounced,
+) {
+    dropped
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(session_id);
+    let unattributed = state.agent.is_none();
+    let path = match (unattributed, state.path.parent(), state.path.file_stem()) {
+        (true, Some(dir), Some(stem)) => {
+            let named = unclobbered(dir, &format!("{}.unattributed", stem.to_string_lossy()));
+            if std::fs::rename(&state.path, &named).is_err() {
+                return;
+            }
+            named
+        }
+        _ => state.path,
+    };
+    on_manifest(&ManifestMark {
+        cid: on_disk.cid,
+        path,
+        statements: on_disk.statements,
+        unattributed,
+    });
 }
 
 /// Whether this event completed a unit of work, and so is worth checkpointing after.
@@ -1361,11 +1435,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> bool {
 
 /// Write what has been recorded so far, so the session is not all-or-nothing. `now` skips the
 /// interval, for a turn end.
-///
-/// The checkpoint carries no coverage node. That is the signal a reader needs: coverage states what
-/// a recording could not see, which is only knowable once it has stopped, so a manifest without one
-/// was written mid-session and may still grow.
-async fn checkpoint(state: &mut SessionState, now: bool) {
+async fn checkpoint(state: &mut SessionState, now: bool, providers: &[Provider]) {
     let count = state.recorder.statement_count();
     if count == state.attempted_at && !now {
         return;
@@ -1386,7 +1456,19 @@ async fn checkpoint(state: &mut SessionState, now: bool) {
     }
     // Pace failed snapshot attempts too, so repeated failures cannot trigger a rewrite per event.
     state.attempted_at = count;
-    let Ok(manifest) = state.recorder.interim().await else {
+    // Calls unlinked so far count as missing in this write's coverage, since it may be the last.
+    let missing: Vec<bool> = state
+        .recorder
+        .provider_requests()
+        .iter()
+        .filter_map(|(_, model, _)| {
+            providers
+                .iter()
+                .find(|provider| provider.serves(model.as_deref()))
+        })
+        .map(|provider| provider.key().is_err())
+        .collect();
+    let Ok(manifest) = state.recorder.interim(&missing).await else {
         return;
     };
     // The signer's registration goes in here too. After a crash this may be the only copy, and
@@ -1397,11 +1479,17 @@ async fn checkpoint(state: &mut SessionState, now: bool) {
             .iter()
             .map(|registration| (**registration).clone()),
     );
-    if let Ok((json, _)) = merged_json(&manifest, merging) {
-        // The result is deliberately unused here: a checkpoint is superseded by the next one and by
-        // the final export, so a failed one costs nothing a later write does not replace. It is the
-        // *export* that must know, because it announces and deletes on the strength of it.
-        let _ = write_atomically(&state.path, &json);
+    if let Ok((json, statements)) = merged_json(&manifest, merging) {
+        // A failed checkpoint costs nothing a later write does not replace, but the file no longer
+        // holds what was last recorded, so shutdown must not settle for it.
+        state.on_disk = write_atomically(&state.path, &json)
+            .then(|| blake3_cid_raw_binary(&json).ok())
+            .flatten()
+            .map(|cid| OnDisk {
+                held: state.held(),
+                cid,
+                statements,
+            });
     }
 }
 
@@ -1450,7 +1538,9 @@ enum Linking {
     /// The queue is idle after a turn end. Only calls the gateway may still be recording, for at
     /// most this long.
     Idle(Duration),
-    /// The session's last chance. Waits longest, and counts the calls that stay missing.
+    /// The session's last chance. Asks nothing, and counts the calls that stay missing: Relay 1.0
+    /// gives the whole shutdown a few seconds, and the idle relinks after each turn end have
+    /// already waited out the gateway's record write.
     Export,
 }
 
@@ -1477,7 +1567,7 @@ fn relink_idle(
             continue;
         };
         if runtime.block_on(link_providers(state, providers, Linking::Idle(share))) {
-            runtime.block_on(checkpoint(state, true));
+            runtime.block_on(checkpoint(state, true, providers));
             state.turn_written = state.recorded();
         }
         let recent = state
@@ -1508,15 +1598,14 @@ async fn link_providers(state: &mut SessionState, providers: &[Provider], when: 
         return false;
     }
     let last = matches!(when, Linking::Export);
-    // Before export a 404 for a call that should be recorded by now gets one ask: it recurs at
-    // every turn end, and the export retries it properly.
-    let (budget, not_found) = match when {
-        Linking::TurnEnd => (provider::TURN_BUDGET, Duration::ZERO),
-        Linking::Idle(share) => (share, Duration::ZERO),
-        Linking::Export => (provider::SESSION_BUDGET, provider::NOT_FOUND_BUDGET),
-    };
     let mut linked_any = false;
-    let mut fetched = provider::fetch_all(providers, wanted.clone(), budget, not_found).await;
+    let mut fetched = match when {
+        Linking::TurnEnd => {
+            provider::fetch_all(providers, wanted.clone(), provider::TURN_BUDGET).await
+        }
+        Linking::Idle(share) => provider::fetch_all(providers, wanted.clone(), share).await,
+        Linking::Export => HashMap::new(),
+    };
     for (relay_request_id, model, _) in wanted {
         let Some(found) = fetched.remove(&relay_request_id) else {
             if last

@@ -129,8 +129,12 @@ the only final export a Codex session will ever take.
 Until then, each turn end (Codex's and Claude Code's `Stop` hook) rewrites the file with everything
 the session has so far: the conversation sealed as it stands, the gateway manifests of the turn's
 calls, and the links to them. The sealed collections are signed and then taken back, because the
-next turn's collections have more members. There is no coverage node until the session ends, which
-is how a reader tells the file may still grow. Ordinary checkpoints between turn ends write the
+next turn's collections have more members. Each write carries the coverage node so far, because
+`nemo-relay run` gives the whole shutdown a few seconds and the last write before it may be the
+final one. Calls not linked yet count as `ProviderManifestMissing` in each write, as they would at
+the end. At shutdown a session with nothing new since its last write is not written again (a
+fragment is only renamed), and the rest are exported smallest first. Only the `eqty.manifest` mark
+says a file is final. Ordinary checkpoints between turn ends write the
 same kind of file, spaced out by how much a rewrite costs. A turn end that recorded nothing new
 skips the rewrite. Only the end of the turn a user's prompt opened waits on the gateway; the end of
 a turn Codex opens for a spawned agent does not, and the user's turn end does not wait for it.
@@ -217,10 +221,9 @@ The gateway marks a record ready only after its own work on the response, which 
 turn end waits. So after a turn end, while no events are queued, calls that ended less than 10 s ago
 are asked about again once a second, each round holding the queue for at most 1 s.
 
-Every call still missing is asked about at each turn end, newest first, for at most 3 s in all,
-and at export, for at most 10 s. At a turn end a call that should be recorded by now gets one ask,
-so calls the gateway never saw cannot use up the 3 s. Only a call still missing at export is
-counted as `ProviderManifestMissing`.
+Every call still missing is asked about at each turn end, newest first, for at most 3 s in all. A
+call that should be recorded by now gets one ask, so calls the gateway never saw cannot use up the
+3 s. The export asks nothing, since Relay's shutdown leaves no time for it.
 
 The gateway's statements are merged exactly as the gateway served them. They are not decoded and
 re-encoded, so each one still hashes to the id its credential signed. Its anchors are kept too.

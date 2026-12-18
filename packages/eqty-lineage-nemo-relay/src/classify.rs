@@ -318,6 +318,10 @@ fn classify_scope(event: &Event, metadata: Option<&Json>) -> Option<LineageEvent
             })
         }
 
+        // Relay 1.0 wraps each Codex task in a nested agent scope. It is the root agent's work, not
+        // a subagent, and its end is not the session's.
+        ("agent", _) if string_at(metadata, "nemo_relay_scope_role") == Some("task") => None,
+
         // Relay converts Claude Code subagent hooks into agent scopes rather than marks.
         // A subagent's scope end must not end the enclosing session.
         ("agent", false) if is_subagent_scope(event, metadata) => {

@@ -1716,8 +1716,8 @@ fn a_manifest_exists_before_the_session_ends() {
         "the checkpoint must carry the statements recorded so far"
     );
     assert!(
-        !decoded_blobs(&written[0]).contains("\"coverage\""),
-        "a mid-session checkpoint carries no coverage node -- that is how a reader tells it is not final"
+        decoded_blobs(&written[0]).contains("\"coverage\""),
+        "a checkpoint states its coverage so far, since it may be the last write Relay allows"
     );
 }
 
@@ -2614,12 +2614,9 @@ fn an_event_that_completes_nothing_writes_no_manifest() {
         classify(&end).expect("a tool end classifies"),
     );
     let written = await_manifests(&into, 1);
-    assert!(
-        !decoded_blobs(&written[0]).contains("\"coverage\""),
-        "still a checkpoint, not an export"
-    );
+    let checkpoint = fs::read(&written[0]).expect("the checkpoint");
 
-    // And the export at shutdown writes over the same path, now with coverage.
+    // Nothing happened since, so shutdown leaves the file as it is: Relay 1.0 allows it seconds.
     drop(mailbox);
     let final_manifests = manifests(&into);
     assert_eq!(
@@ -2627,6 +2624,7 @@ fn an_event_that_completes_nothing_writes_no_manifest() {
         1,
         "one session is one manifest: {final_manifests:?}"
     );
+    assert_eq!(fs::read(&final_manifests[0]).unwrap(), checkpoint);
     assert!(
         decoded_blobs(&final_manifests[0]).contains("\"coverage\""),
         "the finished recording states its coverage"
@@ -3051,14 +3049,13 @@ fn a_denied_path_is_withheld_from_a_failed_calls_arguments_too() {
 }
 
 #[test]
-fn a_manifest_that_could_not_be_written_is_not_announced() {
+fn a_mark_names_the_bytes_on_disk_when_the_final_write_fails() {
     // The mark is the one claim a consumer acts on without re-reading the file, so announcing one
     // for a file holding different bytes is worse than announcing nothing.
     //
-    // `path.exists()` cannot answer "did the write happen", and this is the case that proves it:
-    // checkpoints go to the very path the final manifest replaces, so once one has landed the file
-    // is there whether or not the final write succeeded. The old guard passed on the checkpoint's
-    // existence and announced the *final* manifest's CID over the checkpoint's bytes.
+    // `path.exists()` cannot answer "did the write happen": checkpoints go to the very path the
+    // final manifest replaces, so once one has landed the file is there whether or not the final
+    // write succeeded. A checkpoint that already holds everything is announced as it is.
     //
     // Blocked with a directory rather than with permissions: `just linux-check` runs the suite as
     // root, where a read-only directory does not fail at all. And blocked on the temporary file
@@ -3116,9 +3113,10 @@ fn a_manifest_that_could_not_be_written_is_not_announced() {
         checkpoint_bytes,
         "the failed write must have left the checkpoint untouched"
     );
+    let on_disk = blake3_cid_raw_binary(&checkpoint_bytes).expect("a CID");
     assert!(
-        marks.is_empty(),
-        "a manifest that never landed must not be announced: {marks:#?}"
+        marks.iter().all(|mark| mark.cid == on_disk),
+        "a mark must name the bytes the file holds: {marks:#?}"
     );
 }
 
@@ -3742,8 +3740,16 @@ fn call_sent_as(session: &str, relay_request_id: &str) -> Vec<Event> {
     .collect()
 }
 
-/// Replay `events` with `provider` configured, and return the manifest written.
+/// Replay `events` with `provider` configured, end the turn, which is when the gateway is asked,
+/// and return the manifest written.
 fn replay_linked(events: &[Event], provider: Provider) -> serde_json::Value {
+    let raw = serde_json::to_value(&events[0]).expect("an event serializes");
+    let session = raw["metadata"]["session_id"]
+        .as_str()
+        .expect("a session id");
+    let turn = events[0].uuid().to_string();
+    let root = events[0].parent_uuid().expect("a parent").to_string();
+    let turn_end = turn_scope(session, &turn, &root, "end");
     let into = TempDir::new().expect("a temp dir");
     let router = Arc::new(Mutex::new(SessionRouter::new()));
     let mailbox = Mailbox::start_with_providers(
@@ -3754,7 +3760,7 @@ fn replay_linked(events: &[Event], provider: Provider) -> serde_json::Value {
         ignore_marks(),
         vec![provider],
     );
-    for event in events {
+    for event in events.iter().chain([&turn_end]) {
         let Some(session_id) = router.lock().expect("the router lock").attribute(event) else {
             continue;
         };
@@ -3957,8 +3963,8 @@ fn a_turn_end_writes_the_gateway_manifest_before_the_session_ends() {
             "{turn_name}: and the conversation they join"
         );
         assert!(
-            !blobs.contains("\"EventsDropped\""),
-            "{turn_name}: still no coverage node, since the session may go on"
+            blobs.contains("\"EventsDropped\""),
+            "{turn_name}: and coverage so far"
         );
 
         drop(mailbox);
@@ -4570,7 +4576,7 @@ fn a_signature_that_fails_in_a_discarded_seal_is_not_counted() {
     );
     one_call(&mut recorder);
     runtime
-        .block_on(recorder.interim())
+        .block_on(recorder.interim(&[]))
         .expect("an interim manifest");
     let manifest = runtime.block_on(recorder.finish(None)).expect("a manifest");
     let manifest = serde_json::to_value(&manifest).expect("it serializes");
@@ -5039,18 +5045,11 @@ fn a_notary_that_fails_at_the_first_statement_loses_nothing() {
 #[test]
 fn a_notary_that_fails_at_the_coverage_node_is_reported_in_it() {
     let events = call_sent_as("01a040aa-0000-0000-0000-0000000000c7", "relay-request-c7");
-    let full = replay_signed(&events, session_factory(Some(notary(usize::MAX, false))));
-    // Each of our statements is signed once, and the coverage node's data and metadata come last.
-    // The notary signs everything before them and nothing after.
-    let before_coverage = full["statements"]
-        .as_object()
-        .expect("statements")
-        .iter()
-        .filter(|(id, statement)| {
-            statement["@type"] != "CredentialRegistration" && *id != "urn:cid:notary-identity"
-        })
-        .count()
-        - 2;
+    let (url, asked) = notary_counting(usize::MAX, false);
+    replay_signed(&events, session_factory(Some(url)));
+    // The final coverage node's data and metadata are the last two signatures asked for. The
+    // notary signs everything before them and nothing after.
+    let before_coverage = asked.load(std::sync::atomic::Ordering::SeqCst) - 2;
 
     let ours = replay_signed(
         &events,
