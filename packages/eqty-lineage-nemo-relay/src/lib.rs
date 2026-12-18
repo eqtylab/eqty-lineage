@@ -56,12 +56,12 @@ use subscriber::Delivery;
 pub use subscriber::decode_event;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nemo_relay_plugin::{
-    ConfigDiagnostic, DiagnosticLevel, Event, Json, NativePlugin, PluginContext, PluginRuntime,
-    Result, nemo_relay_plugin,
+    ConfigDiagnostic, DiagnosticLevel, Event, Json, Plugin, PluginContext, PluginFuture,
+    PluginRuntime, nemo_relay_plugin,
 };
 use serde_json::{Map, json};
 
@@ -99,13 +99,11 @@ pub struct Tally {
     pub unannounced: AtomicU64,
 }
 
-/// The plugin object Relay owns for the lifetime of the component.
+/// The plugin object. Relay can keep it after the component closes, so it holds no mailbox: the
+/// subscriber owns the only one, and the final export runs when Relay drops that registration.
 #[derive(Default)]
 pub struct EqtyLineagePlugin {
     tally: Arc<Tally>,
-    /// The subscriber also owns a handle, so final export waits for the last `Arc` to drop.
-    /// Open sessions can already have checkpoints on disk.
-    mailbox: Option<Arc<Mailbox>>,
 }
 
 impl EqtyLineagePlugin {
@@ -120,7 +118,7 @@ impl EqtyLineagePlugin {
     }
 }
 
-impl NativePlugin for EqtyLineagePlugin {
+impl Plugin for EqtyLineagePlugin {
     fn plugin_kind(&self) -> &str {
         PLUGIN_KIND
     }
@@ -130,71 +128,81 @@ impl NativePlugin for EqtyLineagePlugin {
         diagnostics
     }
 
-    fn register(
-        &mut self,
-        plugin_config: &Map<String, Json>,
-        ctx: &mut PluginContext<'_>,
-    ) -> Result<()> {
-        // Registration is the last place a bad config can be refused. Relay calls `validate` first,
-        // but a component can also be configured by hand-writing the TOML block, which skips it.
-        let (config, diagnostics) = Config::parse(plugin_config);
-        // Only errors refuse the registration. A warning says a setting will not do what its name
-        // suggests, which is worth surfacing and not worth declining to record over.
-        if let Some(problem) = diagnostics
-            .iter()
-            .find(|problem| problem.level == DiagnosticLevel::Error)
-        {
-            return Err(problem.message.clone());
-        }
+    /// One recorder per Relay: a second would write its own manifest for every session.
+    fn allows_multiple_components(&self) -> bool {
+        false
+    }
 
-        let policy = Policy::new(config.deny_globs.clone(), config.max_content_bytes);
-        // A factory so each session gets its own signing state. A session whose signer cannot be
-        // created is not recorded, rather than recorded unsigned.
-        let signer = notary::session_factory(notary::url_from_env());
-        // The subscriber is `Fn`, not `FnMut`, so the router's state lives behind a lock.
-        // Relay drives subscribers from its own queue rather than from the agent's critical path, so
-        // this is uncontended in practice -- but it must never be held across anything slow.
-        //
-        // Shared with the mailbox as well as the subscriber, because the router accumulates one
-        // entry per scope and only the mailbox knows when a session is over. The alternative -- a
-        // map that grows for the life of the process -- is a leak in exactly the long-lived gateway
-        // this plugin is meant to be safe inside.
-        let router = Arc::new(Mutex::new(SessionRouter::new()));
+    fn register<'a>(
+        &'a self,
+        plugin_config: &'a Map<String, Json>,
+        ctx: &'a mut PluginContext<'_>,
+    ) -> PluginFuture<'a, ()> {
+        Box::pin(async move {
+            // Registration is the last place a bad config can be refused. Relay calls `validate` first,
+            // but a component can also be configured by hand-writing the TOML block, which skips it.
+            let (config, diagnostics) = Config::parse(plugin_config);
+            // Only errors refuse the registration. A warning says a setting will not do what its name
+            // suggests, which is worth surfacing and not worth declining to record over.
+            if let Some(problem) = diagnostics
+                .iter()
+                .find(|problem| problem.level == DiagnosticLevel::Error)
+            {
+                return Err(problem.message.clone().into());
+            }
 
-        let finished = Arc::clone(&router);
-        // `PluginRuntime` owns the host table by value and retains a reference-counted host
-        // capability, and the SDK declares it `Send + Sync` -- so it can be moved onto the worker
-        // thread, which is the only place a final manifest is written. `ctx` itself cannot: it
-        // borrows the host table for the duration of registration.
-        let runtime = ctx.runtime();
-        let announced = Arc::clone(&self.tally);
-        let mailbox = Arc::new(Mailbox::start_with_providers(
-            config.manifest_dir.clone(),
-            policy,
-            signer,
-            Box::new(move |session_id: &str| {
-                finished
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .forget(session_id);
-            }),
-            Box::new(move |mark: &ManifestMark| announce(&announced, &runtime, mark)),
-            config.provider_manifests.clone(),
-        ));
-        self.mailbox = Some(Arc::clone(&mailbox));
+            let policy = Policy::new(config.deny_globs.clone(), config.max_content_bytes);
+            // A factory so each session gets its own signing state. A session whose signer cannot be
+            // created is not recorded, rather than recorded unsigned.
+            let signer = notary::session_factory(notary::url_from_env());
+            // The subscriber is `Fn`, not `FnMut`, so the router's state lives behind a lock.
+            // Relay drives subscribers from its own queue rather than from the agent's critical path, so
+            // this is uncontended in practice -- but it must never be held across anything slow.
+            //
+            // Shared with the mailbox as well as the subscriber, because the router accumulates one
+            // entry per scope and only the mailbox knows when a session is over. The alternative -- a
+            // map that grows for the life of the process -- is a leak in exactly the long-lived gateway
+            // this plugin is meant to be safe inside.
+            let router = Arc::new(Mutex::new(SessionRouter::new()));
 
-        let tally = Arc::clone(&self.tally);
-        subscriber::register(
-            ctx,
-            SUBSCRIBER_NAME,
-            Box::new(move |delivery| match delivery {
-                Delivery::Event(event) => observe(&tally, &router, &mailbox, event),
-                Delivery::Undecodable(raw) => note_undecodable(&tally, &router, &mailbox, raw),
-                Delivery::Panicked(event) => note_panicked(&tally, &router, &mailbox, event),
-            }),
-        )?;
+            let finished = Arc::clone(&router);
+            // `PluginRuntime` owns the host table by value and retains a reference-counted host
+            // capability, and the SDK declares it `Send + Sync` -- so it can be moved onto the worker
+            // thread, which is the only place a final manifest is written. `ctx` itself cannot: it
+            // borrows the host table for the duration of registration.
+            let runtime = ctx.runtime();
+            let announced = Arc::clone(&self.tally);
+            let closing = Arc::new(AtomicBool::new(false));
+            let closed = Arc::clone(&closing);
+            let mailbox = Arc::new(Mailbox::start_with_providers(
+                config.manifest_dir.clone(),
+                policy,
+                signer,
+                Box::new(move |session_id: &str| {
+                    finished
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .forget(session_id);
+                }),
+                Box::new(move |mark: &ManifestMark| announce(&announced, &runtime, &closed, mark)),
+                config.provider_manifests.clone(),
+            ));
 
-        Ok(())
+            let tally = Arc::clone(&self.tally);
+            let recording = Recording { mailbox, closing };
+            subscriber::register(
+                ctx,
+                SUBSCRIBER_NAME,
+                Box::new(move |delivery| match delivery {
+                    Delivery::Event(event) => observe(&tally, &router, &recording.mailbox, event),
+                    Delivery::Panicked(event) => {
+                        note_panicked(&tally, &router, &recording.mailbox, event)
+                    }
+                }),
+            )?;
+
+            Ok(())
+        })
     }
 }
 
@@ -214,7 +222,26 @@ impl NativePlugin for EqtyLineagePlugin {
 ///
 /// **Not asserted across the ABI.** `tests/regressions.rs` pins what is announced and when;
 /// `abi-test` drives events through the subscriber but does not observe the mark.
-fn announce(tally: &Tally, runtime: &PluginRuntime, mark: &ManifestMark) {
+/// The subscriber's hold on the mailbox. Relay drops it when it closes the component, and dropping
+/// the last mailbox handle runs the final export.
+struct Recording {
+    mailbox: Arc<Mailbox>,
+    closing: Arc<AtomicBool>,
+}
+
+impl Drop for Recording {
+    /// Runs before the mailbox is released. Relay holds a lock while it closes the component that
+    /// emitting a mark also needs, so a mark from the final export would wait on Relay forever.
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+}
+
+fn announce(tally: &Tally, runtime: &PluginRuntime, closing: &AtomicBool, mark: &ManifestMark) {
+    // The manifest is written; only the mark is left out, since Relay is closing the runtime.
+    if closing.load(Ordering::SeqCst) {
+        return;
+    }
     let data = json!({
         "cid": mark.cid,
         "path": mark.path.to_string_lossy(),
@@ -235,27 +262,6 @@ fn announce(tally: &Tally, runtime: &PluginRuntime, mark: &ManifestMark) {
     // on the stream points at it -- so they share a counter rather than pretending to differ.
     if !matches!(outcome, Ok(Ok(()))) {
         tally.unannounced.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// Account for an event that could not be decoded, against its session when it names one.
-///
-/// The process-wide tally cannot tell a reader which manifest is incomplete; `EventsDropped` can.
-fn note_undecodable(
-    tally: &Tally,
-    router: &Mutex<SessionRouter>,
-    mailbox: &Mailbox,
-    raw: Option<&Json>,
-) {
-    tally.undecodable.fetch_add(1, Ordering::Relaxed);
-    let Some(raw) = raw else { return };
-    // Attributed even when it is not charged: a scope must be remembered for its children.
-    let session_id = router
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .attribute_raw(raw);
-    if let Some(session_id) = session_id.filter(|_| may_carry_lineage(raw)) {
-        mailbox.note_dropped(&session_id);
     }
 }
 
@@ -309,4 +315,4 @@ fn observe(tally: &Tally, router: &Mutex<SessionRouter>, mailbox: &Mailbox, even
     }
 }
 
-nemo_relay_plugin!(nemo_relay_register_plugin, EqtyLineagePlugin::new);
+nemo_relay_plugin!(kind = "eqty.lineage", EqtyLineagePlugin::new);

@@ -156,13 +156,13 @@ is how you tell early whether a fix held.
 
 **Wait for the export, not for the process.** The manifest is written from `Drop`, during shutdown,
 so the process stops matching `pgrep` *before* the file is final. Reading in that window returns a
-checkpoint — no coverage node, and whatever the last turn produced still missing — which looks
-exactly like a session that recorded almost nothing. Files on disk race the same way: a patch the
+checkpoint — whatever the last turn produced still missing — which looks exactly like a session that recorded almost nothing. Files on disk race the same way: a patch the
 agent has already applied may not be visible yet.
 
 That window produced two wrong readings and a plausible-sounding conclusion about Codex asserting
 writes it never made. Both readings were premature; the run was fine. Wait for the process to be
-*reaped*, then check that the manifest carries a coverage node before believing anything it says:
+*reaped* before believing anything the manifest says. A checkpoint carries a coverage node too, so
+its presence does not prove the export ran:
 
 ```bash
 while pgrep -f "nemo-relay run" >/dev/null; do sleep 1; done

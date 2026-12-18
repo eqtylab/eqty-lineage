@@ -28,6 +28,23 @@ fn a_streamed_llm_end_decodes_and_carries_its_response() {
     }
 }
 
+/// The SDK's subscriber builds the value from the host's floats with `Number::from_f64`, not from
+/// text, then decodes it with `from_value`. That must decode too, or every streamed call is lost.
+#[test]
+fn a_streamed_llm_end_decodes_as_the_sdk_builds_it() {
+    let mut value: serde_json::Value = serde_json::from_str(&streamed_llm_end()).unwrap();
+    value["category_profile"]["time_to_first_chunk"] =
+        serde_json::Value::Number(serde_json::Number::from_f64(2.698236917).unwrap());
+    let event: Event = serde_json::from_value(value).expect("the event should decode");
+    assert!(matches!(
+        classify(&event),
+        Some(LineageEvent::ModelCallEnded {
+            response: Some(_),
+            ..
+        })
+    ));
+}
+
 /// Pins why `decode_event` exists. If this fails, `arbitrary_precision` has left the dependency
 /// graph and the SDK's typed subscriber would do.
 #[test]

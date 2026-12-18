@@ -30,8 +30,8 @@ id = "eqty.lineage"
 kind = "rust_dynamic"
 
 [compat]
-relay = ">=0.11,<1.0"
-native_api = "1"
+relay = ">=1.0.0,<2.0"
+native_api = "v1.0"
 
 # Relay requires a native plugin to default to disabled. Enabling is an explicit host decision.
 [defaults]
@@ -51,4 +51,3 @@ sha256 = "sha256:<digest of source.artifact -- written by `just nemo-relay-packa
 
 [load]
 library = "libeqty_lineage_nemo_relay.dylib"
-symbol = "nemo_relay_register_plugin"

@@ -985,25 +985,24 @@ impl Recorder {
 
     /// A manifest of the session's work so far, without consuming the recorder.
     ///
-    /// **Not everything recorded.** Two things exist only after [`Self::finish`]: the coverage node,
-    /// and the conversation. Coverage states what the recording could not see, which is only
-    /// knowable once it has stopped -- so a manifest carrying one is complete, and a manifest
-    /// without one was written while the session was still running.
-    ///
-    /// The conversation is absent for a different reason. Its payloads are staged, and a staged blob
-    /// reaches a manifest only because a collection names it, so until a seal names them
+    /// **Not everything recorded.** The coverage node and the conversation exist only after
+    /// [`Self::finish`] or [`Self::interim`]. The conversation's payloads are staged, and a staged
+    /// blob reaches a manifest only because a collection names it, so until a seal names them
     /// `resolve_blobs` drops the prompts and completions, and the model calls go with them.
-    /// Checkpoints use [`Self::interim`], which seals a copy, so they carry the conversation.
     pub async fn snapshot(&self) -> Result<Manifest> {
         self.lineage.snapshot().await
     }
 
-    /// [`Self::snapshot`] with the conversation sealed as it stands, its model calls and their
-    /// provider links, but no coverage node, since the session may still grow.
+    /// [`Self::snapshot`] with the conversation sealed as it stands, its model calls, their
+    /// provider links, and coverage so far. `missing` holds a `key_unset` for each call whose
+    /// provider manifest is not linked yet, counted as if it never will be.
+    ///
+    /// Coverage is in every checkpoint because Relay 1.0 gives the whole shutdown a few seconds, so
+    /// the last checkpoint may be the final manifest. Only the `eqty.manifest` mark says one is final.
     ///
     /// The sealed part is signed and then taken back, because the next seal has more members and
     /// so names different collections. Only `finish` seals for good.
-    pub async fn interim(&mut self) -> Result<Manifest> {
+    pub async fn interim(&mut self, missing: &[bool]) -> Result<Manifest> {
         let mark = self.lineage.mark();
         let kept = (
             self.monologue.clone(),
@@ -1011,9 +1010,15 @@ impl Recorder {
             self.stats.clone(),
             self.bytes.clone(),
         );
+        for &key_unset in missing {
+            self.note_provider_manifest_missing(key_unset);
+        }
         let sealed = self.seal_monologue(None).await;
         let manifest = match sealed {
-            Ok(()) => self.lineage.snapshot().await,
+            Ok(()) => match self.register_final_coverage(None).await {
+                Ok(()) => self.lineage.snapshot().await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         self.lineage.discard(mark);
@@ -1217,21 +1222,25 @@ impl Recorder {
             self.count("MonologueNotSealed");
         }
 
+        self.register_final_coverage(at).await?;
+        let registration = self.lineage.signer_registration();
+        Ok((self.lineage.into_manifest().await?, registration))
+    }
+
+    /// Register coverage, and again if the signer fails while signing it: built before the
+    /// failure, it would say nothing failed.
+    async fn register_final_coverage(&mut self, at: Option<String>) -> Result<()> {
         let mark = self.lineage.mark();
         let fell_back = self.lineage.signer_fell_back();
         let (stats, bytes) = (self.stats.clone(), self.bytes.clone());
         let registered = self.register_coverage(at.clone()).await;
         if !fell_back && self.lineage.signer_fell_back() {
-            // Built before the signer failed, so it says nothing failed: built again.
             self.lineage.take_back(mark);
             (self.stats, self.bytes) = (stats, bytes);
-            self.register_coverage(at).await?;
+            self.register_coverage(at).await
         } else {
-            registered?;
+            registered
         }
-
-        let registration = self.lineage.signer_registration();
-        Ok((self.lineage.into_manifest().await?, registration))
     }
 
     async fn register_coverage(&mut self, at: Option<String>) -> Result<()> {

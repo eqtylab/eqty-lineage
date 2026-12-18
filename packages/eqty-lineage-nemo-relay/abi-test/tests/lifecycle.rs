@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use nemo_relay::api::scope::{
+use nemo_relay::plugin::list_plugin_kinds;
+use nemo_relay::scope::{
     EmitMarkEventParams, PopScopeParams, PushScopeParams, ScopeType, event, pop_scope, push_scope,
 };
-use nemo_relay::api::subscriber::flush_subscribers;
-use nemo_relay::plugin::dynamic::{
-    DynamicPluginKind, PluginHostActivation, VerifiedDynamicPluginSpec,
+use nemo_relay::subscriber::flush_subscribers;
+use nemo_relay_plugin_host::{
+    DynamicPluginKind, PluginConfig, VerifiedDynamicPluginSpec, initialize_with_verified_specs,
 };
-use nemo_relay::plugin::{PluginConfig, list_plugin_kinds};
 use serde_json::{Map, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -47,7 +47,7 @@ async fn the_built_cdylib_loads_and_registers_its_kind() {
         "manifest_dir": manifests.path().to_string_lossy(),
     }));
 
-    let (mut activation, report) = PluginHostActivation::initialize_with_verified_specs(
+    let (mut activation, report) = initialize_with_verified_specs(
         PluginConfig::default(),
         [VerifiedDynamicPluginSpec {
             plugin_id: PLUGIN_ID.into(),
@@ -85,7 +85,7 @@ async fn events_emitted_by_the_host_are_recorded() {
     let manifest = write_manifest(manifest_dir.path(), library);
     let manifests = TempDir::new().expect("output directory");
 
-    let (mut activation, report) = PluginHostActivation::initialize_with_verified_specs(
+    let (mut activation, report) = initialize_with_verified_specs(
         PluginConfig::default(),
         [VerifiedDynamicPluginSpec {
             plugin_id: PLUGIN_ID.into(),
@@ -153,7 +153,7 @@ async fn a_bad_config_is_refused_rather_than_recorded_badly() {
     let manifest_dir = TempDir::new().expect("manifest directory");
     let manifest = write_manifest(manifest_dir.path(), library);
 
-    let outcome = PluginHostActivation::initialize_with_verified_specs(
+    let outcome = initialize_with_verified_specs(
         PluginConfig::default(),
         [VerifiedDynamicPluginSpec {
             plugin_id: PLUGIN_ID.into(),

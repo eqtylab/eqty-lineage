@@ -23,6 +23,8 @@
             rustc
             rustfmt
             clippy
+            # NeMo Relay's host crates, which the ABI test builds, generate protobuf code with it.
+            buf
             # The notary signer's HTTP client links OpenSSL on Linux.
             openssl
             pkg-config
